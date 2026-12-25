@@ -31,7 +31,7 @@ mod rows;
 mod validate;
 
 use crate::errors::FrseError;
-pub use decode::{FrsePinnedPage, PageDecoder};
+pub use decode::PageDecoder;
 pub use encode::{EncodeInput, FrseCodec, FrseEncoder, SizeEstimate};
 pub use filter::PageFilter;
 use layout::ValidatedLayout;
@@ -90,19 +90,6 @@ impl<'a> FrsePage<'a> {
     #[must_use]
     pub const fn decode(&self) -> PageDecoder<'a> {
         PageDecoder::new(*self)
-    }
-
-    /// Prepare a reusable [`FrsePinnedPage`] decoder handle over this page, pre-unpacking its
-    /// `SymbolTable` (plus a compact 16-byte L1 inline lookup table), `WholeDictionary` views, or
-    /// `Radix` metadata/exceptions once so repeated warm decodes, single-row random access, and
-    /// `indices` / `indices_views` gathers bypass per-call TLS lookup and setup overhead.
-    ///
-    /// # Errors
-    /// Returns [`FrseError`] if an unvalidated ([`Self::open_trusted`]) page contains corrupt
-    /// inner metadata.
-    #[inline]
-    pub fn into_pinned(self) -> Result<FrsePinnedPage<'a>, FrseError> {
-        FrsePinnedPage::new(self)
     }
 
     /// Borrow a scalar per-row metadata and predicate view (`is_valid`, `byte_len`, `eq`).

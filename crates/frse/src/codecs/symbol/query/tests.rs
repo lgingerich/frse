@@ -1,8 +1,8 @@
-use super::nfa::{START_MASK, U12_TILE_TOKENS, U12NfaKind};
+use super::nfa::{START_MASK, U12_TILE_TOKENS, U12NfaSimd};
 use proptest::prelude::*;
 
 use super::*;
-use crate::codecs::symbol::symbol_table_capacity;
+use crate::codecs::symbol::{SYMBOLS_MAX, SymbolWidth, symbol_table_capacity};
 
 /// A `U8` table holding `phrases` (each `1..=16` bytes), padded like a trained one.
 fn table_of(phrases: &[Vec<u8>]) -> SymbolTable {
@@ -50,27 +50,33 @@ proptest! {
         let table = table_of(&phrases);
         let in_refs: Vec<&[u8]> = in_targets.iter().map(Vec::as_slice).collect();
         let mut buffer = Vec::new();
-        let heads = NeedleHeads::new::<false>(&in_refs);
+        let heads = NeedleAffixes::heads::<false>(&in_refs);
         for (index, phrase) in phrases.iter().map(Vec::as_slice).enumerate() {
             let eq = reference(target.starts_with(phrase), phrase.len() == target.len());
-            prop_assert_eq!(table.build_eq_verdicts(&target, &mut buffer)[index], eq);
+            prop_assert_eq!(table.build_eq_verdicts(&target, false, &mut buffer)[index], eq);
             let common = phrase.len().min(target.len());
             let prefix = reference(
                 phrase[..common] == target[..common],
                 phrase.len() >= target.len(),
             );
-            prop_assert_eq!(table.build_prefix_verdicts(&target, &mut buffer)[index], prefix);
+            prop_assert_eq!(
+                table.build_prefix_verdicts(&target, false, &mut buffer)[index],
+                prefix
+            );
             let suffix = reference(
                 phrase[phrase.len() - common..] == target[target.len() - common..],
                 phrase.len() >= target.len(),
             );
-            prop_assert_eq!(table.build_suffix_verdicts(&target, &mut buffer)[index], suffix);
+            prop_assert_eq!(
+                table.build_suffix_verdicts(&target, false, &mut buffer)[index],
+                suffix
+            );
             let in_list = reference(
                 in_refs.iter().any(|in_target| in_target.starts_with(phrase)),
                 false,
             );
             prop_assert_eq!(
-                table.build_in_verdicts::<false>(&heads, &mut buffer)[index],
+                table.build_in_affix_verdicts::<false, false>(&heads, &mut buffer)[index],
                 in_list
             );
         }
@@ -103,11 +109,8 @@ proptest! {
                 present[usize::from(byte)]
             }
         });
-        prop_assert_eq!(table.might_contain_bytes(&needle), expected_exact);
-        prop_assert_eq!(
-            table.might_contain_bytes_ignore_ascii_case(&needle),
-            expected_ci
-        );
+        prop_assert_eq!(table.might_contain_bytes(&needle, false), expected_exact);
+        prop_assert_eq!(table.might_contain_bytes(&needle, true), expected_ci);
     }
 }
 
@@ -116,15 +119,15 @@ fn present_bytes_edge_cases_and_lazy_init() {
     let empty = SymbolTable::empty();
     assert_eq!(*empty.present_bytes(), crate::util::bytes::ByteMask::EMPTY);
     for (needle, want) in [(b"".as_slice(), true), (b"a", false)] {
-        assert_eq!(empty.might_contain_bytes(needle), want);
-        assert_eq!(empty.might_contain_bytes_ignore_ascii_case(needle), want);
+        assert_eq!(empty.might_contain_bytes(needle, false), want);
+        assert_eq!(empty.might_contain_bytes(needle, true), want);
     }
 
     // Lowercase-only letters plus non-letter punctuation (`@` = 0x40, `[` = 0x5B) and high
     // byte `0xC1` (must NOT case-fold to `0xE1` or `` ` `` / `{`).
     let fresh = table_of(&[b"abc".to_vec(), vec![b'@', b'[', 0xC1]]);
     assert!(!fresh.has_present_bytes());
-    assert!(fresh.might_contain_bytes(b"") && fresh.might_contain_bytes_ignore_ascii_case(b""));
+    assert!(fresh.might_contain_bytes(b"", false) && fresh.might_contain_bytes(b"", true));
     assert!(!fresh.has_present_bytes());
 
     let exact_clone = fresh.clone();
@@ -140,11 +143,8 @@ fn present_bytes_edge_cases_and_lazy_init() {
         (&[0xC1][..], true, true),
         (&[0xE1][..], false, false),
     ] {
-        assert_eq!(exact_clone.might_contain_bytes(needle), want_exact);
-        assert_eq!(
-            ci_clone.might_contain_bytes_ignore_ascii_case(needle),
-            want_ci
-        );
+        assert_eq!(exact_clone.might_contain_bytes(needle, false), want_exact);
+        assert_eq!(ci_clone.might_contain_bytes(needle, true), want_ci);
     }
     assert!(exact_clone.has_present_bytes() && ci_clone.has_present_bytes());
     assert!(!fresh.has_present_bytes());
@@ -287,12 +287,13 @@ fn table_with_width_and_long_prefixes(
     )
 }
 
-/// Pack symbol codes into a `U8` or continuous `U12` payload.
+/// Pack symbol codes into a `U8` or continuous `U12` payload (padded with `SYMBOL_WIRE_TAIL_PAD`
+/// trailing zero bytes for `U12` quad/SIMD loaders, matching `SymbolPayloadView`).
 fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
     match width {
         SymbolWidth::U8 => codes.iter().map(|&c| narrow(c)).collect(),
         SymbolWidth::U12 => {
-            let mut out = Vec::with_capacity(codes.len() + codes.len().div_ceil(2));
+            let mut out = Vec::with_capacity(codes.len() + codes.len().div_ceil(2) + 16);
             let (pairs, remainder) = codes.as_chunks::<2>();
             for &[c0, c1] in pairs {
                 out.push(narrow(c0 & 0xFF));
@@ -303,6 +304,7 @@ fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
                 out.push(narrow(c0 & 0xFF));
                 out.push(narrow((c0 >> 8) & 0x0F));
             }
+            out.extend_from_slice(&[0u8; crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD]);
             out
         }
     }
@@ -604,7 +606,7 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
     }
     let body: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
     let table = table_with_width_and_long_prefixes(SymbolWidth::U12, &body, &[]);
-    assert_eq!(table.table_capacity(), 1024);
+    assert_eq!(table.table_capacity(), SYMBOLS_MAX);
 
     // Place each anchor at varied even/odd positions inside a 96-token stream.
     let mut codes = vec![0usize; 96];
@@ -623,14 +625,8 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
             let matcher = nfa.u12_simd(simd);
             for start in [0usize, 1, 2, 17, 34, 35, 36, 60] {
                 for end in [start, (start + 10).min(codes.len()), codes.len()] {
-                    let expected = nfa.scan_u12_tier_short_find::<1024>(&stream, start..end, 0);
-                    let got = nfa.scan_u12_tier_find_simd::<_, 1024>(
-                        simd,
-                        &matcher,
-                        &stream,
-                        start..end,
-                        0,
-                    );
+                    let expected = nfa.scan_tokens_find(&table, &stream, start..end, 0);
+                    let got = nfa.scan_u12_find_simd(simd, &matcher, &stream, start..end, 0);
                     assert_eq!(got, expected, "needle={needle:?} range={start}..{end}");
                 }
             }
@@ -669,7 +665,7 @@ fn build_u12_boundary_test_table() -> (SymbolTable, usize) {
 #[test]
 fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
     let (table, last_caret) = build_u12_boundary_test_table();
-    assert_eq!(table.table_capacity(), 1024);
+    assert_eq!(table.table_capacity(), SYMBOLS_MAX);
     let cases: [(&[u8], usize, u8); 5] = [
         (b"abcdefg!ijklmnop", 17, 0),
         (b"abcdefg@ijklmnop", 19, 1),
@@ -704,26 +700,18 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
             let stream = encode_tokens(SymbolWidth::U12, &codes);
             fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
                 let matcher = nfa.u12_simd(simd);
-                let got_kind = match matcher.kind {
-                    U12NfaKind::One(_) => 0,
-                    U12NfaKind::Two(_, _) => 1,
-                    U12NfaKind::Four(_, _, _, _) => 2,
-                    U12NfaKind::Bloom(_) => 3,
-                    U12NfaKind::Scalar => 4,
-                    U12NfaKind::Empty => 5,
+                let got_kind = match matcher {
+                    U12NfaSimd::One(_) => 0,
+                    U12NfaSimd::Two(_, _) => 1,
+                    U12NfaSimd::Four(_, _, _, _) => 2,
+                    U12NfaSimd::Bloom(_) => 3,
+                    U12NfaSimd::Scalar => 4,
                 };
                 assert_eq!(got_kind, expected_kind, "needle={needle:?}");
                 for start in [0usize, 1] {
                     for end in [codes.len(), match_start + 16, match_start + 15] {
-                        let expected =
-                            nfa.scan_u12_tier_short_find::<1024>(&stream, start..end, 0);
-                        let got = nfa.scan_u12_tier_find_simd::<_, 1024>(
-                            simd,
-                            &matcher,
-                            &stream,
-                            start..end,
-                            0,
-                        );
+                        let expected = nfa.scan_tokens_find(&table, &stream, start..end, 0);
+                        let got = nfa.scan_u12_find_simd(simd, &matcher, &stream, start..end, 0);
                         assert_eq!(
                             got, expected,
                             "needle={needle:?} offset={offset} range={start}..{end}"
@@ -731,6 +719,141 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
                     }
                 }
             });
+        }
+    }
+}
+
+fn ref_in_affix_verdict<const IS_SUFFIX: bool>(
+    phrase: &[u8],
+    needles: &[&[u8]],
+    ci: bool,
+) -> Verdict {
+    let clen = phrase.len().min(16);
+    if clen == 0 {
+        return Verdict::Reject;
+    }
+    let p_affix = if IS_SUFFIX {
+        &phrase[phrase.len() - clen..]
+    } else {
+        &phrase[..clen]
+    };
+    let matched = needles.iter().any(|&n| {
+        n.len() >= clen && {
+            let n_affix = if IS_SUFFIX {
+                &n[n.len() - clen..]
+            } else {
+                &n[..clen]
+            };
+            slices_eq_case(p_affix, n_affix, ci)
+        }
+    });
+    if matched {
+        Verdict::Undecided
+    } else {
+        Verdict::Reject
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn proptest_swar_suffix_and_in_affix_verdicts_match_reference(
+        use_u12 in any::<bool>(),
+        odd_tail in any::<bool>(),
+        body_phrases in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B'), Just(b'z'), Just(0x80u8)],
+                1..=16,
+            ),
+            1..=20,
+        ),
+        long_phrases in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B')],
+                17..=40,
+            ),
+            0..=4,
+        ),
+        suffix in prop::collection::vec(
+            prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B'), Just(b'z'), Just(0x80u8)],
+            0..=40,
+        ),
+        in_needles in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B'), Just(b'z')],
+                0..=40,
+            ),
+            0..=10,
+        ),
+    ) {
+        let width = if use_u12 { SymbolWidth::U12 } else { SymbolWidth::U8 };
+        let mut body = body_phrases;
+        if use_u12 && odd_tail && body.len() % 2 == 0 {
+            body.push(b"aB".to_vec());
+        }
+        let body_refs: Vec<&[u8]> = body.iter().map(Vec::as_slice).collect();
+        let long_refs: Vec<&[u8]> = long_phrases.iter().map(Vec::as_slice).collect();
+        let table = table_with_width_and_long_prefixes(width, &body_refs, &long_refs);
+        let sym_count = usize::from(table.symbol_count());
+        let mut buf = Vec::new();
+
+        // 1. `build_suffix_verdicts` exact & CI (empty suffix, 1..=16, 17..=40, LongPrefix).
+        for ci in [false, true] {
+            let got = table.build_suffix_verdicts(&suffix, ci, &mut buf);
+            prop_assert_eq!(got.len(), table.table_capacity());
+            for (idx, &v) in got.iter().enumerate().take(sym_count) {
+                let phrase = table.any_phrase(idx);
+                let want = if suffix.is_empty() {
+                    Verdict::Accept
+                } else if ci {
+                    eval_suffix_ends_with::<true>(phrase, false, &suffix)
+                } else {
+                    eval_suffix_ends_with::<false>(phrase, false, &suffix)
+                };
+                prop_assert_eq!(v, want, "suffix ci={} idx={}", ci, idx);
+            }
+            for &pad in &got[sym_count..] {
+                prop_assert_eq!(pad, Verdict::Reject);
+            }
+        }
+
+        // 2. `build_in_affix_verdicts` across all 4 (IS_SUFFIX, IGNORE_ASCII_CASE) modes.
+        let mut needles = in_needles;
+        needles.push(Vec::new());
+        if let Some(first) = body.first() {
+            needles.push(first.clone());
+            let mut ext16 = first.clone();
+            ext16.resize(16, b'a');
+            needles.push(ext16.clone());
+            let mut ext17 = ext16;
+            ext17.push(b'B');
+            needles.push(ext17);
+        }
+        let nrefs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
+
+        let heads_cs = NeedleAffixes::heads::<false>(&nrefs);
+        let got_h_cs = table.build_in_affix_verdicts::<false, false>(&heads_cs, &mut buf);
+        for (idx, &v) in got_h_cs.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<false>(table.any_phrase(idx), &nrefs, false));
+        }
+
+        let heads_ci = NeedleAffixes::heads::<true>(&nrefs);
+        let got_h_ci = table.build_in_affix_verdicts::<false, true>(&heads_ci, &mut buf);
+        for (idx, &v) in got_h_ci.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<false>(table.any_phrase(idx), &nrefs, true));
+        }
+
+        let tails_cs = NeedleAffixes::tails::<false>(&nrefs);
+        let got_t_cs = table.build_in_affix_verdicts::<true, false>(&tails_cs, &mut buf);
+        for (idx, &v) in got_t_cs.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<true>(table.any_phrase(idx), &nrefs, false));
+        }
+
+        let tails_ci = NeedleAffixes::tails::<true>(&nrefs);
+        let got_t_ci = table.build_in_affix_verdicts::<true, true>(&tails_ci, &mut buf);
+        for (idx, &v) in got_t_ci.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<true>(table.any_phrase(idx), &nrefs, true));
         }
     }
 }

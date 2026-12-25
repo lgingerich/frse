@@ -129,42 +129,115 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>)> {
     ));
     wires.push(("Framed/Sym".to_string(), pdict_block.into_inner()));
 
+    // Explicitly include Direct + RowLz (long repetitive JSON-like rows with intra-row matches).
+    let row_lz_storage: Vec<Vec<u8>> = (0..rows_per_block.max(64))
+        .map(|i| {
+            let org = format!("organization-{:03}", i % 19);
+            let repo = format!("cloud-service-mesh-gateway-{:02}", i % 13);
+            let mut s = format!(
+                r#"{{"event_id":{i:06},"repository":"{org}/{repo}","url":"https://github.com/{org}/{repo}","commits":["#
+            );
+            for c in 0..6usize {
+                let h = next_u64();
+                if c > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    r#"{{"sha":"{h:016x}","email":"bot@{org}.example.org","msg":"rollout {org}/{repo} shard {c}","url":"https://github.com/{org}/{repo}/commit/{h:016x}"}}"#
+                ));
+            }
+            s.push_str("]}");
+            s.into_bytes()
+        })
+        .collect();
+    let row_lz_refs: Vec<&[u8]> = row_lz_storage.iter().map(Vec::as_slice).collect();
+    let row_lz_block = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&row_lz_refs)
+        .unwrap();
+    assert_eq!(row_lz_block.as_page().residual_mode(), ResidualMode::RowLz);
+    wires.push(("Direct/RowLz".to_string(), row_lz_block.into_inner()));
+
     wires
 }
 
-/// Exercise every public read/query path on a validated page to prove it can never panic.
-fn exercise_page_panic_free(page: FrsePage<'_>) {
-    let mut decoded_data = Vec::new();
-    let mut offsets = Vec::new();
-    page.decode().all(&mut decoded_data, &mut offsets);
-    assert_eq!(offsets.len(), page.row_count() as usize + 1);
+/// Exercise every public filter, prune, and single-row path to prove zero panics / OOBs.
+fn exercise_filter_prune_and_row_panic_free(page: FrsePage<'_>) {
+    use std::ops::Bound;
 
+    let n = page.row_count();
     let mut bitmap = Vec::new();
-    page.filter()
-        .eq(b"probe", &mut bitmap)
-        .expect("selection mask covers every row");
-    page.filter()
-        .starts_with(b"pr", &mut bitmap)
-        .expect("selection mask covers every row");
-    page.filter()
-        .lt(b"m", &mut bitmap)
-        .expect("selection mask covers every row");
-    page.filter()
-        .contains(b"abc", &mut bitmap)
-        .expect("selection mask covers every row");
+    let in_small: [&[u8]; 3] = [b"", b"probe", b"https://example.com/v1"];
+    let in_large_owned: Vec<Vec<u8>> = (0..20usize)
+        .map(|i| format!("https://example.com/item-{i:04}").into_bytes())
+        .collect();
+    let in_large: Vec<&[u8]> = in_large_owned.iter().map(Vec::as_slice).collect();
+
+    let _ = page.filter().eq(b"probe", &mut bitmap);
+    let _ = page.filter().ne(b"probe", &mut bitmap);
+    let _ = page.filter().ignore_ascii_case().eq(b"PROBE", &mut bitmap);
+    let _ = page.filter().in_values(&in_small, &mut bitmap);
+    let _ = page.filter().in_values(&in_large, &mut bitmap);
+    let _ = page
+        .filter()
+        .ignore_ascii_case()
+        .in_values(&in_large, &mut bitmap);
+    let _ = page.filter().starts_with(b"pr", &mut bitmap);
+    let _ = page.filter().ends_with(b"be", &mut bitmap);
+    let _ = page.filter().contains(b"abc", &mut bitmap);
+    let _ = page.filter().like(b"%abc%", &mut bitmap);
+    let _ = page.filter().like(b"%", &mut bitmap);
+    let _ = page
+        .filter()
+        .ignore_ascii_case()
+        .like(b"%ABC%", &mut bitmap);
+    let _ = page.filter().lt(b"m", &mut bitmap);
+    let _ = page.filter().between(
+        Bound::Included(b"a".as_slice()),
+        Bound::Excluded(b"z".as_slice()),
+        &mut bitmap,
+    );
 
     let _ = page.prune().might_contain(b"probe");
     let _ = page.prune().might_contain_prefix(b"pr");
+    let _ = page.prune().might_contain_prefix(b"");
+    let _ = page.prune().might_contain_range(
+        Bound::Included(b"a".as_slice()),
+        Bound::Included(b"z".as_slice()),
+    );
     let _ = page.prune().might_contain_like(b"%abc%");
+    let _ = page.prune().might_contain_like(b"%");
 
     let mut row_buf = Vec::new();
-    let step = (page.row_count() as usize / 16).max(1);
-    for row_idx in (0..page.row_count()).step_by(step) {
-        let _ = page.rows().byte_len(row_idx).unwrap();
-        page.decode().row(row_idx, &mut row_buf).unwrap();
-        let _ = page.rows().eq(row_idx, b"probe").unwrap();
-        let _ = page.rows().ne(row_idx, b"probe").unwrap();
+    let step = (n as usize / 16).max(1);
+    for row_idx in (0..n).step_by(step) {
+        let _ = page.rows().byte_len(row_idx);
+        let _ = page.decode().row(row_idx, &mut row_buf);
+        let _ = page.rows().eq(row_idx, b"probe");
+        let _ = page.rows().ne(row_idx, b"probe");
     }
+}
+
+/// Exercise every public read/query/prune path on a page to prove it never panics or reads OOB.
+fn exercise_page_panic_free(page: FrsePage<'_>) {
+    let n = page.row_count();
+    let mut decoded_data = Vec::new();
+    let mut offsets = Vec::new();
+    page.decode().all(&mut decoded_data, &mut offsets);
+    assert_eq!(offsets.len(), n as usize + 1);
+
+    let (mut range_data, mut range_offs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    let mid = n / 2;
+    let _ = page
+        .decode()
+        .range(0..mid, &mut range_data, &mut range_offs);
+    let _ = page
+        .decode()
+        .range(mid..n, &mut range_data, &mut range_offs);
+    let _ = page
+        .decode()
+        .range_views(0..mid, 0, &mut range_data, &mut views);
+
+    exercise_filter_prune_and_row_panic_free(page);
 }
 
 /// Truncated headers, bad magic/version, reserved flag bits, and trailing wire bytes are rejected
@@ -802,7 +875,6 @@ fn rejects_delta16_symbol_with_long_prefixes() {
     sym_table.extend_from_slice(&1u16.to_le_bytes()); // prefix_count = 1
     sym_table.push(0u8); // len - 17 = 0 -> 17 B
     sym_table.extend_from_slice(long_prefix);
-    sym_table.push(1u8); // max_len = 1
     sym_table.push(1u8); // body phrase lens = [1]
     sym_table.push(b'a'); // body phrase bytes
 
@@ -820,24 +892,24 @@ fn rejects_delta16_symbol_with_long_prefixes() {
         direct_flags,
         1,
         17,
-        &[(1, &sym_table), (4, &row_lens), (7, &residuals)],
+        &[(1, &row_lens), (4, &sym_table), (5, &residuals)],
     );
     let page = FrsePage::open(&valid_direct, &opts).expect("Direct+LongPrefix must be valid");
     let mut row = Vec::new();
     page.decode().row(0, &mut row).unwrap();
     assert_eq!(row.as_slice(), long_prefix);
 
-    // Same payload with FLAG_PREFIX_DELTA16 + [5] AUX must be rejected.
+    // Same payload with FLAG_PREFIX_DELTA16 + [2] AUX must be rejected.
     let delta16_flags = FLAG_PREFIX_DELTA16 | (2u16 << 2) | FLAG_ALL_ASCII;
     let invalid_delta16 = build_frse_v1_page(
         delta16_flags,
         1,
         17,
         &[
-            (1, &sym_table),
-            (4, &row_lens),
-            (5, &aux_plens),
-            (7, &residuals),
+            (1, &row_lens),
+            (2, &aux_plens),
+            (4, &sym_table),
+            (5, &residuals),
         ],
     );
     assert!(
@@ -862,16 +934,16 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
     residuals.extend_from_slice(&[0u8; 16]); // SYMBOL_WIRE_TAIL_PAD
 
     // Baseline with body_count == 1 is accepted and decodes `"abc"`.
-    let valid_sym_table = [1u8, 0, 0, 1, 1, b'a'];
+    let valid_sym_table = [1u8, 0, 0, 1, b'a'];
     let valid = build_frse_v1_page(
         flags,
         1,
         3,
         &[
-            (1, &valid_sym_table),
-            (3, cp),
-            (4, &row_lens),
-            (7, &residuals),
+            (1, &row_lens),
+            (4, &valid_sym_table),
+            (5, &residuals),
+            (7, cp),
         ],
     );
     let page = FrsePage::open(&valid, &opts).expect("non-empty symbol dict must open");
@@ -886,10 +958,10 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
         1,
         3,
         &[
-            (1, &empty_sym_table),
-            (3, cp),
-            (4, &row_lens),
-            (7, &residuals),
+            (1, &row_lens),
+            (4, &empty_sym_table),
+            (5, &residuals),
+            (7, cp),
         ],
     );
     assert!(
@@ -914,13 +986,14 @@ fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
         (1u16 << 2) | FLAG_SORTED_UNIQUE | FLAG_ALL_ASCII,
         4,
         12,
-        &[(4, &dict_row_lens), (7, b"aaabbbcccddd")],
+        &[(1, &dict_row_lens), (5, b"aaabbbcccddd")],
     );
     let mut dict_ids = Vec::new();
     dict_ids.extend_from_slice(&[2u8, 0x06, 0, 0]); // bit_width = 2, CONST_U16 | OFFSET_U16
     dict_ids.extend_from_slice(&u16::MAX.to_le_bytes()); // PACKED_GROUP_U16
     dict_ids.extend_from_slice(&0u16.to_le_bytes()); // packed offset = 0
     dict_ids.push(1 | (2 << 2) | (1 << 4) | (2 << 6)); // [1, 2, 1, 2]
+    dict_ids.extend_from_slice(&[0u8; 8]); // MINI_TAIL_PAD
     let wire_non_null = build_frse_v1_page(
         flag_is_whole_dict | FLAG_ALL_ASCII,
         4,
@@ -947,6 +1020,7 @@ fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
     nullable_ids.extend_from_slice(&u16::MAX.to_le_bytes()); // PACKED_GROUP_U16
     nullable_ids.extend_from_slice(&0u16.to_le_bytes());
     nullable_ids.push((1 << 2) | (2 << 4) | (1 << 6)); // [0 (NULL), 1, 2, 1]
+    nullable_ids.extend_from_slice(&[0u8; 8]); // MINI_TAIL_PAD
     let validity = [0b1110u8]; // row 0 is NULL, rows 1..=3 valid
     let wire_nullable = build_frse_v1_page(
         flag_is_whole_dict | flag_has_nulls | FLAG_ALL_ASCII,
@@ -992,8 +1066,8 @@ fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_
 
     let empty_bad_modes = [
         build_frse_v1_page((1u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[]),
-        build_frse_v1_page((2u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(1, &sym_table)]),
-        build_frse_v1_page((4u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(2, &alphabet16)]),
+        build_frse_v1_page((2u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(4, &sym_table)]),
+        build_frse_v1_page((4u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(3, &alphabet16)]),
         build_frse_v1_page((6u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[]),
     ];
     for wire in empty_bad_modes {
@@ -1019,24 +1093,24 @@ fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_
     let radix_zero_res = [0u8; 4]; // 1 group offset = 0
 
     let all_null_bad_modes = [
-        build_frse_v1_page(all_null_base | (1u16 << 2), 4, 0, &[(4, &zero_row_lens)]),
+        build_frse_v1_page(all_null_base | (1u16 << 2), 4, 0, &[(1, &zero_row_lens)]),
         build_frse_v1_page(
             all_null_base | (2u16 << 2),
             4,
             0,
-            &[(1, &sym_table), (4, &zero_row_lens), (7, &sym_zero_res)],
+            &[(1, &zero_row_lens), (4, &sym_table), (5, &sym_zero_res)],
         ),
         build_frse_v1_page(
             all_null_base | (4u16 << 2),
             4,
             0,
-            &[(2, &alphabet16), (4, &zero_row_lens), (7, &radix_zero_res)],
+            &[(1, &zero_row_lens), (3, &alphabet16), (5, &radix_zero_res)],
         ),
         build_frse_v1_page(
             all_null_base | (6u16 << 2),
             4,
             0,
-            &[(4, &zero_row_lens), (7, &row_lz_all_null)],
+            &[(1, &zero_row_lens), (5, &row_lz_all_null)],
         ),
     ];
     for wire in all_null_bad_modes {
@@ -1054,21 +1128,21 @@ fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_
 #[test]
 fn rejects_radix_page_with_empty_exception_entry() {
     let opts = DecodeOptions::default();
-    let mut alphabet16 = [0u8; 16];
-    alphabet16[0] = b'a';
-    alphabet16[1] = b'b';
+    let alphabet16 = [2u8, b'a', b'b'];
     // 2 rows: row 0 = "" (len 0), row 1 = "ab" (len 2).
-    // ROW_LENS = MODE_SINGLE_GROUP, min=0, bw=2, deltas=[0, 2] => 0b0000_1000 = 0x08.
-    let row_lens = [1u8, 0x02, 0x08];
-    // Nibble16 payload: group_offset[0]=0, row 0 emits 0 bytes, row 1 "ab" -> nibbles (0, 1) = 0x10.
-    let residuals = [0u8, 0, 0, 0, 0x10];
+    // ROW_LENS = MODE_INDEXED(1), dir=[(off=0, cum=0)], group=[min=0, bw=2, deltas=[0, 2]=0x08].
+    let row_lens = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x08];
+    // Nibble16 payload: group_offset[0]=0, row 0 emits 0 bytes, row 1 "ab" -> nibbles (0, 1) = 0x10,
+    // followed by 32 zero tail pad bytes (`RADIX_WIRE_TAIL_PAD`).
+    let mut residuals = vec![0u8, 0, 0, 0, 0x10];
+    residuals.resize(residuals.len() + 32, 0);
 
     // Baseline without exceptions opens and decodes ["", "ab"].
     let baseline = build_frse_v1_page(
         (4u16 << 2) | FLAG_ALL_ASCII,
         2,
         2,
-        &[(2, &alphabet16), (4, &row_lens), (7, &residuals)],
+        &[(1, &row_lens), (3, &alphabet16), (5, &residuals)],
     );
     let page = FrsePage::open(&baseline, &opts).expect("valid Nibble16 page");
     let mut row = Vec::new();
@@ -1078,17 +1152,21 @@ fn rejects_radix_page_with_empty_exception_entry() {
     assert_eq!(row.as_slice(), b"ab");
 
     // Same page with [6] EXCEPTIONS containing 1 empty (0-byte) entry for row 0 must be rejected.
-    // RadixExceptions wire: count=1, row_ids=[0] (const 0 -> [0x00]), lens=[0] (const 0 -> [0x00]), data=[].
-    let empty_exc = [1u8, 0, 0, 0, 0x00, 0x00];
+    // RadixExceptions wire: count=1, ids_len=5 + MODE_CONSTANT(0), lens_len=5 + MODE_CONSTANT(0), data=[].
+    let empty_exc = [
+        1u8, 0, 0, 0, // exception_count = 1
+        5, 0, 0, 0, 0, 0, 0, 0, 0, // ids: len=5, MODE_CONSTANT(0)
+        5, 0, 0, 0, 0, 0, 0, 0, 0, // lens: len=5, MODE_CONSTANT(0)
+    ];
     let with_empty_exc = build_frse_v1_page(
         (4u16 << 2) | FLAG_HAS_EXCEPTIONS | FLAG_ALL_ASCII,
         2,
         2,
         &[
-            (2, &alphabet16),
-            (4, &row_lens),
+            (1, &row_lens),
+            (3, &alphabet16),
+            (5, &residuals),
             (6, &empty_exc),
-            (7, &residuals),
         ],
     );
     assert!(
@@ -1117,7 +1195,7 @@ fn rejects_row_lz_page_with_trailing_zero_token() {
             (6u16 << 2) | FLAG_ALL_ASCII,
             1,
             4,
-            &[(4, &row_lens), (7, &residuals)],
+            &[(1, &row_lens), (5, &residuals)],
         )
     };
 
@@ -1143,13 +1221,13 @@ fn rejects_row_lz_page_with_trailing_zero_token() {
 fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
     let opts = DecodeOptions::default();
 
-    // 1. Constant [3, 3] encoded as MODE_SINGLE_GROUP (bit_width == 0) instead of MODE_CONSTANT.
-    let non_canon_single = [1u8, 0x40, 3];
+    // 1. Constant [3, 3] encoded as MODE_INDEXED (1 constant group) instead of MODE_CONSTANT.
+    let non_canon_single = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 3];
     let page_single = build_frse_v1_page(
         (1u16 << 2) | FLAG_ALL_ASCII,
         2,
         6,
-        &[(4, &non_canon_single), (7, b"abcdef")],
+        &[(1, &non_canon_single), (5, b"abcdef")],
     );
     assert!(matches!(
         FrsePage::open(&page_single, &opts),
@@ -1158,13 +1236,13 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
 
     // 2. Constant [0; 65] encoded as MODE_INDEXED with two constant-0 groups instead of MODE_CONSTANT.
     let mut non_canon_indexed = Vec::new();
-    non_canon_indexed.push(2u8); // MODE_INDEXED
+    non_canon_indexed.push(1u8); // MODE_INDEXED
     non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&1u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&[0x00, 0x00]);
-    let page_indexed = build_frse_v1_page(FLAG_ALL_ASCII, 65, 0, &[(4, &non_canon_indexed)]);
+    let page_indexed = build_frse_v1_page(FLAG_ALL_ASCII, 65, 0, &[(1, &non_canon_indexed)]);
     assert!(matches!(
         FrsePage::open(&page_indexed, &opts),
         Err(FrseError::CorruptBlock { .. })
@@ -1172,16 +1250,16 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
 
     // 3. 64 rows: row 0 has len 200, rows 1..64 have len 0. Dense FoR (bw=8 -> 64 B) is strictly
     //    larger than Sparse FoR (2 + 1 + 1 = 4 B), so dense encoding must be rejected.
-    let mut dense_row_lens = vec![0u8; 2 + 64];
-    dense_row_lens[0] = 1; // MODE_SINGLE_GROUP
-    dense_row_lens[1] = 8; // min_code = 0, dense bit_width = 8
-    dense_row_lens[2] = 200; // lane 0 = 200, lanes 1..64 = 0
+    let mut dense_row_lens = vec![0u8; 1 + 8 + 1 + 64];
+    dense_row_lens[0] = 1; // MODE_INDEXED
+    dense_row_lens[9] = 8; // min_code = 0, dense bit_width = 8
+    dense_row_lens[10] = 200; // lane 0 = 200, lanes 1..64 = 0
     let payload = vec![b'a'; 200];
     let page_dense = build_frse_v1_page(
         (1u16 << 2) | FLAG_ALL_ASCII,
         64,
         200,
-        &[(4, &dense_row_lens), (7, &payload)],
+        &[(1, &dense_row_lens), (5, &payload)],
     );
     assert!(matches!(
         FrsePage::open(&page_dense, &opts),
@@ -1236,4 +1314,139 @@ fn rejects_whole_dictionary_with_non_canonical_mini_block_sparse_or_rle() {
         FrsePage::open(&bad_rle, &opts),
         Err(FrseError::CorruptBlock { .. })
     ));
+}
+
+/// Adversarial multi-byte mutations, section-header corruptions, zeroed symbol counts, and
+/// `open_trusted` structural header/cross-section forgeries across all `AnchorMode x ResidualMode`
+/// combinations must never panic or read OOB on any filter, prune, or decode path.
+#[test]
+fn adversarial_wire_mutations_and_open_trusted_forgeries_never_panic() {
+    let mut rng_state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_u64 = || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+    let opts = DecodeOptions::new();
+
+    for (name, wire) in sample_wires(96) {
+        // 1. Multi-byte random mutations across all sections through untrusted `FrsePage::open`.
+        for _ in 0..48 {
+            let mut mutated = wire.clone();
+            let flips = 2 + usize::try_from(next_u64() % 5).unwrap();
+            for _ in 0..flips {
+                let pos = usize::try_from(next_u64() % mutated.len() as u64).unwrap();
+                mutated[pos] ^= ((next_u64() & 0xFE) as u8) | 1;
+            }
+            if let Ok(page) = FrsePage::open(&mutated, &opts) {
+                exercise_page_panic_free(page);
+            }
+        }
+
+        // 2. Forged `total_raw_bytes` + flipped `FLAG_ALL_ASCII` through `FrsePage::open_trusted`.
+        for forged_total in [0u32, 12, u32::MAX] {
+            let mut mutated = wire.clone();
+            mutated[12..16].copy_from_slice(&forged_total.to_le_bytes());
+            if let Ok(page) = FrsePage::open_trusted(&mutated) {
+                // `filter`, `prune`, `rows`, and `decode().row` must never panic on forged header
+                // `total_raw_bytes` (`decode().all` explicitly documents panicking on corrupt
+                // `open_trusted` buffers whose inner lengths disagree with `total_raw_bytes`).
+                exercise_filter_prune_and_row_panic_free(page);
+            }
+        }
+        {
+            let mut mutated = wire.clone();
+            let flags = read_flags(&mutated) ^ FLAG_ALL_ASCII;
+            mutated[6..8].copy_from_slice(&flags.to_le_bytes());
+            if let Ok(page) = FrsePage::open_trusted(&mutated) {
+                exercise_page_panic_free(page);
+            }
+        }
+
+        // 3. Zeroed `SymbolTable` (`symbol_count = 0`, valid empty `[4] SYMBOL_TABLE` = `[0; 4]`)
+        //    on Symbol pages: rejected by `open`, and must never panic via `open_trusted` on any
+        //    filter, prune, or single-row path.
+        if let Some((sym_off, sym_len)) = crate::section_span(&wire, 4) {
+            let mut zero_sym = wire.clone();
+            let flags = read_flags(&wire) & !FLAG_HAS_CHECKSUM;
+            let num_rows = u32::from_le_bytes(wire[8..12].try_into().unwrap());
+            let total_raw = u32::from_le_bytes(wire[12..16].try_into().unwrap());
+            let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
+            for slot in 0u8..8 {
+                if let Some((off, len)) = crate::section_span(&wire, slot) {
+                    if slot == 4 {
+                        sections.push((4, vec![0u8, 0, 0, 0]));
+                    } else {
+                        sections.push((slot, wire[off..off + len].to_vec()));
+                    }
+                }
+            }
+            let sec_refs: Vec<(u8, &[u8])> =
+                sections.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+            let forged = build_frse_v1_page(flags, num_rows, total_raw, &sec_refs);
+            assert!(
+                FrsePage::open(&forged, &opts).is_err(),
+                "{name}: zeroed symbol table must be rejected by open"
+            );
+            if let Ok(page) = FrsePage::open_trusted(&forged) {
+                exercise_filter_prune_and_row_panic_free(page);
+            }
+            if sym_len >= 4 {
+                zero_sym[sym_off..sym_off + 4].fill(0);
+                if let Ok(page) = FrsePage::open(&zero_sym, &opts) {
+                    exercise_page_panic_free(page);
+                }
+            }
+        }
+
+        // 4. Targeted section-header & group-metadata mutations in slots 1, 2, 5, 6 through `open`,
+        //    plus mismatched valid `MODE_CONSTANT` `row_lens` (`0` and `1`) through `open` & `open_trusted`.
+        for target_slot in [1u8, 2, 5, 6] {
+            if let Some((off, len)) = crate::section_span(&wire, target_slot) {
+                for delta_off in [0usize, 1, 4, 8, len.saturating_sub(1)] {
+                    if delta_off < len {
+                        let mut m = wire.clone();
+                        m[off + delta_off] ^= 0xFF;
+                        if let Ok(page) = FrsePage::open(&m, &opts) {
+                            exercise_page_panic_free(page);
+                        }
+                    }
+                }
+            }
+        }
+        if crate::section_span(&wire, 1).is_some()
+            && crate::section_span(&wire, 2).is_none()
+            && (read_flags(&wire) & 1) == 0
+        {
+            let flags = read_flags(&wire) & !FLAG_HAS_CHECKSUM;
+            let num_rows = u32::from_le_bytes(wire[8..12].try_into().unwrap());
+            let total_raw = u32::from_le_bytes(wire[12..16].try_into().unwrap());
+            for bad_len in [0u32, 1] {
+                let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
+                for slot in 0u8..8 {
+                    if let Some((off, len)) = crate::section_span(&wire, slot) {
+                        if slot == 1 {
+                            sections.push((1, indexed_packed_const(bad_len).to_vec()));
+                        } else {
+                            sections.push((slot, wire[off..off + len].to_vec()));
+                        }
+                    }
+                }
+                let sec_refs: Vec<(u8, &[u8])> =
+                    sections.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+                let forged = build_frse_v1_page(flags, num_rows, total_raw, &sec_refs);
+                if let Ok(page) = FrsePage::open(&forged, &opts) {
+                    exercise_page_panic_free(page);
+                }
+                if let Ok(page) = FrsePage::open_trusted(&forged)
+                    && page.residual_mode() != ResidualMode::RowLz
+                {
+                    // `RowLz` inner LZ77 stream decode requires `row_lens` to match token output
+                    // length (enforced by `FrsePage::open`); all other framed modes stay panic-free.
+                    exercise_filter_prune_and_row_panic_free(page);
+                }
+            }
+        }
+    }
 }

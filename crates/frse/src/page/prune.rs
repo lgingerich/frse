@@ -1,27 +1,19 @@
 //! Strictly `O(1)` / `O(log D)` non-materializing pruning ([`PagePruner`]) and explicit full-scan
 //! [`compute_min_max`] statistics over [`FrsePage`].
 
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
-use super::pattern::{LikeLenBounds, eval_like_prune};
+use super::pattern::eval_like_prune;
 use super::repr::{
-    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RawPayloadView,
-    WholeDictPage,
+    FramedPage, FrsePage, PageKind, ParsedRadixMeta, WholeDictPage, with_decode_scratch,
 };
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
-use crate::codecs::symbol::{SymbolTable, SymbolWidth, read_u12_token};
-use crate::util::bytes::{
-    ByteMask, is_empty_range, next_prefix_upper_bound, strip_prefix_from_bounds,
-};
-use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::util::bytes::{ByteMask, is_empty_range, strip_prefix_from_bounds};
 
 /// Strictly `O(1)` / `O(log D)` non-materializing pruning view returned by [`FrsePage::prune`].
-///
-/// Every method guarantees **zero false negatives**: returning `false` proves no valid (non-null)
-/// row in the page can satisfy the predicate, without scanning rows or decoding payloads.
 #[derive(Debug, Clone, Copy)]
 pub struct PagePruner<'a> {
     page: FrsePage<'a>,
@@ -38,28 +30,46 @@ impl<'a> PagePruner<'a> {
         self.page.row_count() > 0 && !self.page.all_null()
     }
 
-    /// Zero-false-negative point pruning for `= needle`.
-    #[must_use]
-    pub fn might_contain(&self, needle: &[u8]) -> bool {
+    #[inline]
+    fn prune_bytes(
+        &self,
+        needle: &[u8],
+        empty_matches: bool,
+        on_wd: impl FnOnce(WholeDictPage<'a>) -> bool,
+        on_const: impl FnOnce(&'a [u8]) -> bool,
+        on_framed: impl FnOnce(FramedPage<'a>) -> bool,
+    ) -> bool {
         if !self.has_valid_rows() {
             return false;
+        }
+        if empty_matches && needle.is_empty() {
+            return true;
         }
         if self.page.is_ascii() && !needle.is_ascii() {
             return false;
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                if wd.dict_count() == 0 {
-                    return false;
-                }
-                // Safe conservative fallback to `true` on malformed trusted buffers.
+            PageKind::WholeDict(wd) => wd.dict_count() > 0 && on_wd(wd),
+            PageKind::Constant(cp) => on_const(cp.value()),
+            PageKind::Framed(fp) => on_framed(fp),
+        }
+    }
+
+    /// Zero-false-negative point pruning for `= needle`.
+    #[must_use]
+    pub fn might_contain(&self, needle: &[u8]) -> bool {
+        // Conservative fallback to `true` on malformed trusted buffers.
+        self.prune_bytes(
+            needle,
+            false,
+            |wd| {
                 wd.dict_page()
                     .sorted_binary_search(needle)
                     .map_or(true, |r| r.is_ok())
-            }
-            PageKind::Constant(cp) => cp.value() == needle,
-            PageKind::Framed(fp) => framed_might_match(fp, needle, false),
-        }
+            },
+            |val| val == needle,
+            |fp| framed_might_match(fp, needle, false),
+        )
     }
 
     /// Zero-false-negative range pruning for `lower..upper`.
@@ -70,13 +80,8 @@ impl<'a> PagePruner<'a> {
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
-                if wd.dict_count() == 0 {
-                    return false;
-                }
-                // Conservative fallback on malformed trusted buffers.
-                wd.dict_page()
-                    .sorted_range_overlaps(lower, upper)
-                    .unwrap_or(true)
+                wd.dict_count() > 0
+                    && sorted_range_overlaps(wd.dict_page(), lower, upper).unwrap_or(true)
             }
             PageKind::Constant(cp) => bounds_overlap_min_max(lower, upper, cp.value(), cp.value()),
             PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
@@ -89,48 +94,23 @@ impl<'a> PagePruner<'a> {
     /// Zero-false-negative prefix pruning for `LIKE 'prefix%'`.
     #[must_use]
     pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
-        if !self.has_valid_rows() {
-            return false;
-        }
-        if prefix.is_empty() {
-            return true;
-        }
-        if self.page.is_ascii() && !prefix.is_ascii() {
-            return false;
-        }
-        match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                if wd.dict_count() == 0 {
-                    return false;
-                }
-                // Conservative fallback on malformed trusted buffers.
-                wd.dict_page()
-                    .sorted_prefix_overlaps(prefix)
-                    .unwrap_or(true)
-            }
-            PageKind::Constant(cp) => cp.value().starts_with(prefix),
-            PageKind::Framed(fp) => framed_might_match(fp, prefix, true),
-        }
+        self.prune_bytes(
+            prefix,
+            true,
+            |wd| sorted_prefix_overlaps(wd.dict_page(), prefix).unwrap_or(true),
+            |val| val.starts_with(prefix),
+            |fp| framed_might_match(fp, prefix, true),
+        )
     }
 
-    /// Zero-false-negative substring pruning helper used by [`Self::might_contain_like`].
     fn might_contain_substring(&self, needle: &[u8]) -> bool {
-        if !self.has_valid_rows() {
-            return false;
-        }
-        if needle.is_empty() {
-            return true;
-        }
-        if self.page.is_ascii() && !needle.is_ascii() {
-            return false;
-        }
-        match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                PagePruner::new(wd.dict_page()).might_contain_substring(needle)
-            }
-            PageKind::Constant(cp) => cp.value().windows(needle.len()).any(|w| w == needle),
-            PageKind::Framed(fp) => framed_might_contain_substring(fp, needle),
-        }
+        self.prune_bytes(
+            needle,
+            true,
+            |wd| PagePruner::new(wd.dict_page()).might_contain_substring(needle),
+            |val| val.windows(needle.len()).any(|w| w == needle),
+            |fp| framed_might_contain_substring(fp, needle),
+        )
     }
 
     /// Zero-false-negative SQL `LIKE` pattern pruning.
@@ -139,70 +119,126 @@ impl<'a> PagePruner<'a> {
         if !self.has_valid_rows() {
             return false;
         }
-        match self.page.kind() {
-            PageKind::Framed(fp) => {
-                if let ResidualLayout::Symbol { symbol_table, .. } = fp.layout.residuals {
-                    return framed_symbol_might_contain_like(
-                        fp,
-                        symbol_table,
-                        self.page.is_ascii(),
-                        pattern,
-                    );
-                }
-                let all_ascii = self.page.is_ascii();
-                let const_len = framed_const_len(fp);
-                eval_like_prune(
-                    pattern,
-                    |lit| {
-                        if all_ascii && !lit.is_ascii() {
-                            return false;
-                        }
-                        framed_might_match(fp, lit, false)
-                    },
-                    |seg, is_prefix| {
-                        if all_ascii && !seg.is_ascii() {
-                            return false;
-                        }
-                        if is_prefix {
-                            framed_might_match(fp, seg, true)
-                        } else {
-                            framed_might_contain_substring(fp, seg)
-                        }
-                    },
-                    |bounds| like_len_bounds_ok(const_len, all_ascii, bounds),
-                )
-            }
-            PageKind::Constant(cp) => {
-                let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(pattern);
-                fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
-                    matcher.scanner(simd, self.page.is_ascii()).matches(cp.value())
-                })
-            }
-            PageKind::WholeDict(wd) => {
-                if wd.dict_count() == 0 {
-                    return false;
-                }
-                let dict_pruner = PagePruner::new(wd.dict_page());
-                let all_ascii = self.page.is_ascii();
-                let dict_const_len = match wd.dict_page().kind() {
-                    PageKind::Framed(dfp) => framed_const_len(dfp),
-                    PageKind::WholeDict(_) | PageKind::Constant(_) => None,
-                };
-                eval_like_prune(
-                    pattern,
-                    |lit| self.might_contain(lit),
-                    |seg, is_prefix| {
-                        if is_prefix {
-                            self.might_contain_prefix(seg)
-                        } else {
-                            dict_pruner.might_contain_substring(seg)
-                        }
-                    },
-                    |bounds| like_len_bounds_ok(dict_const_len, all_ascii, bounds),
-                )
-            }
+        if let PageKind::Constant(cp) = self.page.kind() {
+            let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(
+                pattern,
+                self.page.is_ascii(),
+            );
+            return fearless_simd::dispatch!(crate::util::slop::simd_level(), simd => {
+                matcher.scanner(simd).matches(cp.value())
+            });
         }
+        let all_ascii = self.page.is_ascii();
+        if let PageKind::Framed(fp) = self.page.kind()
+            && let ResidualLayout::Symbol { symbol_table, .. } = fp.layout.residuals
+        {
+            return framed_symbol_might_contain_like(fp, symbol_table, all_ascii, pattern);
+        }
+        let const_len = match self.page.kind() {
+            PageKind::Framed(fp) => framed_const_len(fp),
+            PageKind::WholeDict(wd) if wd.dict_count() == 0 => return false,
+            PageKind::WholeDict(wd) => framed_const_len(wd.dict_framed()),
+            PageKind::Constant(_) => unreachable!(),
+        };
+        eval_like_prune(
+            pattern,
+            |lit| self.might_contain(lit),
+            |seg, is_prefix| {
+                if is_prefix {
+                    self.might_contain_prefix(seg)
+                } else {
+                    self.might_contain_substring(seg)
+                }
+            },
+            |bounds| like_const_len_ok(const_len, all_ascii, bounds),
+        )
     }
+}
+
+#[inline(always)]
+fn like_const_len_ok(
+    const_len: Option<u32>,
+    all_ascii: bool,
+    bounds: super::pattern::LikeLenBounds,
+) -> bool {
+    const_len.map(u64::from).is_none_or(|clen| {
+        bounds.min_bytes <= clen && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
+    })
+}
+
+#[inline(always)]
+fn symbol_table_might_match_body(
+    table: &crate::codecs::symbol::SymbolTable,
+    is_delta16: bool,
+    body: &[u8],
+    is_prefix: bool,
+) -> bool {
+    body.is_empty()
+        || (table.might_contain_bytes(body, false)
+            && (is_delta16
+                || !if is_prefix {
+                    table.build_lex_tok0_plan::<true>(body)
+                } else {
+                    table.build_lex_tok0_plan::<false>(body)
+                }
+                .is_empty()))
+}
+
+fn row_matches_at(
+    page: FrsePage<'_>,
+    row_id: u32,
+    pred: impl FnOnce(&[u8]) -> bool,
+) -> Result<bool, crate::errors::FrseError> {
+    with_decode_scratch(|buf| {
+        PageDecoder::new(page).row(row_id, buf)?;
+        Ok(pred(buf.as_slice()))
+    })
+}
+
+fn sorted_range_overlaps(
+    page: FrsePage<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<bool, crate::errors::FrseError> {
+    let count = page.row_count();
+    if count == 0 || is_empty_range(lower, upper) {
+        return Ok(false);
+    }
+    let lo = match lower {
+        Bound::Unbounded => 0,
+        Bound::Included(k) => match page.sorted_binary_search(k)? {
+            // `is_empty_range` already verified `k` satisfies `upper`, so an exact hit proves overlap.
+            Ok(_) => return Ok(true),
+            Err(i) => i,
+        },
+        Bound::Excluded(k) => page.sorted_partition_point_le(k)?,
+    };
+    if lo >= count {
+        return Ok(false);
+    }
+    match upper {
+        Bound::Unbounded => Ok(true),
+        Bound::Included(hi) => row_matches_at(page, lo, |row| row <= hi),
+        Bound::Excluded(hi) => row_matches_at(page, lo, |row| row < hi),
+    }
+}
+
+fn sorted_prefix_overlaps(
+    page: FrsePage<'_>,
+    prefix: &[u8],
+) -> Result<bool, crate::errors::FrseError> {
+    let count = page.row_count();
+    if count == 0 || prefix.is_empty() {
+        return Ok(count != 0);
+    }
+    let pos = match page.sorted_binary_search(prefix)? {
+        Ok(_) => return Ok(true),
+        Err(i) => i,
+    };
+    if pos >= count {
+        return Ok(false);
+    }
+    row_matches_at(page, pos, |row| row.starts_with(prefix))
 }
 
 #[inline(always)]
@@ -212,51 +248,48 @@ fn framed_const_len(fp: FramedPage<'_>) -> Option<u32> {
 }
 
 #[inline(always)]
-fn like_len_bounds_ok(const_len: Option<u32>, all_ascii: bool, bounds: LikeLenBounds) -> bool {
+const fn const_len_matches_query(
+    const_len: Option<u32>,
+    query_len: usize,
+    is_prefix: bool,
+) -> bool {
     let Some(clen) = const_len else {
         return true;
     };
-    let clen = u64::from(clen);
-    if bounds.min_bytes > clen {
-        return false;
+    let clen = clen as usize;
+    if is_prefix {
+        query_len <= clen
+    } else {
+        query_len == clen
     }
-    if !bounds.saw_percent && all_ascii && bounds.min_bytes != clen {
-        return false;
-    }
-    true
 }
 
-/// Strip `cp` from `query` for exact (`!is_prefix`) or prefix (`is_prefix`) pruning, returning
-/// `ControlFlow::Break(verdict)` when the answer is already determined or `ControlFlow::Continue(body)`
-/// with the residual slice to test against the page body.
 #[inline(always)]
 fn strip_const_prefix_query<'a>(
     fp: FramedPage<'_>,
     cp: &[u8],
     query: &'a [u8],
     is_prefix: bool,
-) -> std::ops::ControlFlow<bool, &'a [u8]> {
+) -> ControlFlow<bool, &'a [u8]> {
     if cp.is_empty() {
-        return std::ops::ControlFlow::Continue(query);
+        return ControlFlow::Continue(query);
     }
     if query.is_empty() {
-        return std::ops::ControlFlow::Break(fp.layout.header.const_prefix_allows_empty());
+        return ControlFlow::Break(is_prefix || fp.layout.header.const_prefix_allows_empty());
     }
     if is_prefix && query.len() <= cp.len() {
-        return std::ops::ControlFlow::Break(cp.starts_with(query));
+        return ControlFlow::Break(cp.starts_with(query));
     }
     if !query.starts_with(cp) {
-        return std::ops::ControlFlow::Break(false);
+        return ControlFlow::Break(false);
     }
     let body = &query[cp.len()..];
     if !is_prefix && body.is_empty() {
-        return std::ops::ControlFlow::Break(true);
+        return ControlFlow::Break(true);
     }
-    std::ops::ControlFlow::Continue(body)
+    ControlFlow::Continue(body)
 }
 
-/// Single-open, zero-allocation `LIKE` pruner for `Framed` + `ResidualLayout::Symbol` pages:
-/// enters `with_symbol_table` at most once across all literal segments of `pattern`.
 fn framed_symbol_might_contain_like(
     fp: FramedPage<'_>,
     symbol_table: super::layout::SectionSpan,
@@ -265,107 +298,58 @@ fn framed_symbol_might_contain_like(
 ) -> bool {
     let const_len = framed_const_len(fp);
     let cp = fp.const_prefix();
-    let cp_mask = if cp.is_empty() {
-        ByteMask::EMPTY
-    } else {
-        ByteMask::from_slice(cp)
-    };
-    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    let is_delta16 = fp.layout.delta16_prefix_lens.is_some();
     fp.with_symbol_table(symbol_table, |table| {
-        let sym_mask = *table.present_bytes();
-        let combined_mask = if cp.is_empty() {
-            sym_mask
-        } else {
-            cp_mask.union(sym_mask)
+        let mut sub_mask: Option<ByteMask> = None;
+        let check_match = |query: &[u8], is_prefix: bool| -> bool {
+            if is_prefix && query.is_empty() {
+                return true;
+            }
+            if (all_ascii && !query.is_ascii())
+                || !const_len_matches_query(const_len, query.len(), is_prefix)
+            {
+                return false;
+            }
+            match strip_const_prefix_query(fp, cp, query, is_prefix) {
+                ControlFlow::Break(verdict) => verdict,
+                ControlFlow::Continue(body) => {
+                    symbol_table_might_match_body(table, is_delta16, body, is_prefix)
+                }
+            }
         };
         eval_like_prune(
             pattern,
-            |lit| {
-                if all_ascii && !lit.is_ascii() {
-                    return false;
-                }
-                if let Some(clen) = const_len
-                    && lit.len() != clen as usize
-                {
-                    return false;
-                }
-                framed_symbol_matches_with_table(fp, cp, is_delta16, table, lit, false)
-            },
+            |lit| check_match(lit, false),
             |seg, is_prefix| {
-                if all_ascii && !seg.is_ascii() {
-                    return false;
-                }
-                if let Some(clen) = const_len
-                    && seg.len() > clen as usize
-                {
-                    return false;
-                }
                 if is_prefix {
-                    framed_symbol_matches_with_table(fp, cp, is_delta16, table, seg, true)
+                    check_match(seg, true)
                 } else {
-                    combined_mask.covers(seg, false)
+                    if all_ascii && !seg.is_ascii() {
+                        return false;
+                    }
+                    if const_len.is_some_and(|c| seg.len() > c as usize) {
+                        return false;
+                    }
+                    let mask = sub_mask.get_or_insert_with(|| {
+                        ByteMask::from_slice(cp).union(*table.present_bytes())
+                    });
+                    mask.covers(seg, false)
                 }
             },
-            |bounds| like_len_bounds_ok(const_len, all_ascii, bounds),
+            |bounds| like_const_len_ok(const_len, all_ascii, bounds),
         )
     })
 }
 
-#[inline]
-fn symbol_first_token_might_match(
-    fp: FramedPage<'_>,
-    table: &SymbolTable,
-    body: &[u8],
-    is_prefix: bool,
-) -> bool {
-    if fp.layout.header.lex_sorted_syms() {
-        if is_prefix {
-            !table.build_lex_prefix_plan(body).is_empty()
-        } else {
-            !table.build_lex_eq_plan(body).is_empty()
-        }
-    } else {
-        table.any_first_token_matches(body)
-    }
-}
-
-#[inline]
-fn framed_symbol_matches_with_table(
-    fp: FramedPage<'_>,
-    cp: &[u8],
-    is_delta16: bool,
-    table: &SymbolTable,
-    query: &[u8],
-    is_prefix: bool,
-) -> bool {
-    let body = match strip_const_prefix_query(fp, cp, query, is_prefix) {
-        std::ops::ControlFlow::Break(verdict) => return verdict,
-        std::ops::ControlFlow::Continue(body) => body,
-    };
-    body.is_empty()
-        || (table.might_contain_bytes(body)
-            && (is_delta16 || symbol_first_token_might_match(fp, table, body, is_prefix)))
-}
-
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
-    if let Some(const_len) = framed_const_len(fp) {
-        let clen = const_len as usize;
-        if (!is_prefix && query.len() != clen) || (is_prefix && query.len() > clen) {
-            return false;
-        }
+    if !const_len_matches_query(framed_const_len(fp), query.len(), is_prefix) {
+        return false;
     }
-    let cp = fp.const_prefix();
-    if !cp.is_empty() {
-        return match strip_const_prefix_query(fp, cp, query, is_prefix) {
-            std::ops::ControlFlow::Break(verdict) => verdict,
-            std::ops::ControlFlow::Continue(body) => framed_body_might_match(fp, body, is_prefix),
-        };
-    }
-    framed_body_might_match(fp, query, is_prefix)
-}
-
-fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> bool {
-    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    let body = match strip_const_prefix_query(fp, fp.const_prefix(), query, is_prefix) {
+        ControlFlow::Break(verdict) => return verdict,
+        ControlFlow::Continue(body) => body,
+    };
+    let is_delta16 = fp.layout.delta16_prefix_lens.is_some();
     match fp.layout.residuals {
         ResidualLayout::Empty => !is_prefix && body.is_empty(),
         ResidualLayout::Radix {
@@ -374,16 +358,18 @@ fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> 
             exceptions: None,
             ..
         } => ParsedRadixMeta::parse(mode, fp.slice(meta)).map_or(true, |parsed| {
-            clean_radix_body_matches(&parsed, is_delta16, body, is_prefix)
-        }),
-        ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => {
-            // Sound for both Direct and Delta16: every byte of every body appears in RESIDUALS.
-            // Under Direct, token 0 (body or LongPrefix) must also match the start of `body`.
-            fp.with_symbol_table(symbol_table, |table| {
-                table.might_contain_bytes(body)
-                    && (is_delta16 || symbol_first_token_might_match(fp, table, body, is_prefix))
+            clean_radix_matches(&parsed, is_delta16, body, |skeleton, alphabet, b| {
+                if is_prefix {
+                    skeleton.matches_prefix(b, alphabet)
+                } else {
+                    b.is_empty() || skeleton.matches_row(b, alphabet)
+                }
             })
-        }
+        }),
+        ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => fp
+            .with_symbol_table(symbol_table, |table| {
+                symbol_table_might_match_body(table, is_delta16, body, is_prefix)
+            }),
         _ => true,
     }
 }
@@ -393,46 +379,36 @@ fn first_byte_domain_overlaps(
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> bool {
-    let min_slice = [min_b];
     let upper_ok = match upper {
         Bound::Unbounded => true,
-        Bound::Included(hi) => &min_slice[..] <= hi,
-        Bound::Excluded(hi) => &min_slice[..] < hi,
+        Bound::Included(hi) => [min_b].as_slice() <= hi,
+        Bound::Excluded(hi) => [min_b].as_slice() < hi,
     };
-    if !upper_ok {
-        return false;
-    }
-    let Some(next_b) = max_b.checked_add(1) else {
-        return true;
-    };
-    let hi_next = [next_b];
-    match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) | Bound::Excluded(lo) => lo < &hi_next[..],
-    }
+    upper_ok
+        && max_b.checked_add(1).is_none_or(|next_b| match lower {
+            Bound::Unbounded => true,
+            Bound::Included(lo) | Bound::Excluded(lo) => lo < [next_b].as_slice(),
+        })
 }
 
 fn body_first_byte_bounds(fp: FramedPage<'_>) -> Option<(u8, u8)> {
-    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    let is_delta16 = fp.layout.delta16_prefix_lens.is_some();
     match fp.layout.residuals {
         ResidualLayout::Radix {
             mode,
             meta,
             exceptions: None,
             ..
-        } => {
-            let parsed = ParsedRadixMeta::parse(mode, fp.slice(meta)).ok()?;
-            match parsed {
-                ParsedRadixMeta::Nibble16 { alphabet } => Some(alphabet.min_max_byte()),
-                ParsedRadixMeta::Radix64 { alphabet } => Some(alphabet.min_max_byte()),
-                ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } if !is_delta16 => {
-                    skeleton.first_byte_bounds(&alphabet)
-                }
-                ParsedRadixMeta::SkeletonNibble16 { .. } => None,
+        } => match ParsedRadixMeta::parse(mode, fp.slice(meta)).ok()? {
+            ParsedRadixMeta::Nibble16 { alphabet } => Some(alphabet.min_max_byte()),
+            ParsedRadixMeta::Radix64 { alphabet } => Some(alphabet.min_max_byte()),
+            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } if !is_delta16 => {
+                skeleton.first_byte_bounds(&alphabet)
             }
-        }
+            ParsedRadixMeta::SkeletonNibble16 { .. } => None,
+        },
         ResidualLayout::Symbol { symbol_table, .. } => {
-            fp.with_symbol_table(symbol_table, |table| table.present_bytes().min_max_byte())
+            fp.with_symbol_table(symbol_table, |t| t.present_bytes().min_max_byte())
         }
         _ => None,
     }
@@ -450,34 +426,30 @@ fn framed_might_contain_range(
         {
             return true;
         }
-        if !prefix_domain_overlaps_range(cp, lower, upper) {
-            return false;
-        }
         let Some(stripped) = strip_prefix_from_bounds(cp, lower, upper) else {
             return false;
         };
+        if is_empty_range(stripped.0, stripped.1) {
+            return false;
+        }
         stripped
     } else {
         (lower, upper)
     };
-    let const_len = fp.row_lens().ok().and_then(|l| l.constant_value());
-    let body_can_be_empty = const_len.is_none_or(|c| (c as usize) <= cp.len());
+    let body_can_be_empty = framed_const_len(fp).is_none_or(|c| (c as usize) <= cp.len());
     if body_can_be_empty && bounds_overlap_min_max(body_lo, body_hi, b"", b"") {
         return true;
     }
-    let Some(byte_bounds) = body_first_byte_bounds(fp) else {
-        return true;
-    };
-    first_byte_domain_overlaps(byte_bounds, body_lo, body_hi)
+    body_first_byte_bounds(fp).is_none_or(|b| first_byte_domain_overlaps(b, body_lo, body_hi))
 }
 
 fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
-    if let Some(const_len) = fp.row_lens().ok().and_then(|l| l.constant_value())
-        && needle.len() > const_len as usize
+    if let Some(clen) = framed_const_len(fp)
+        && needle.len() > clen as usize
     {
         return false;
     }
-    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    let is_delta16 = fp.layout.delta16_prefix_lens.is_some();
     let cp = fp.const_prefix();
     let cp_mask = ByteMask::from_slice(cp);
     match fp.layout.residuals {
@@ -487,22 +459,12 @@ fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
             meta,
             exceptions: None,
             ..
-        } => {
-            let Ok(parsed) = ParsedRadixMeta::parse(mode, fp.slice(meta)) else {
-                return true;
-            };
-            radix_might_contain_substring(&parsed, cp, &cp_mask, is_delta16, needle)
-        }
-        ResidualLayout::Symbol { symbol_table, .. } => {
-            fp.with_symbol_table(symbol_table, |table| {
-                let mask = if cp.is_empty() {
-                    *table.present_bytes()
-                } else {
-                    cp_mask.union(*table.present_bytes())
-                };
-                mask.covers(needle, false)
-            })
-        }
+        } => ParsedRadixMeta::parse(mode, fp.slice(meta)).map_or(true, |p| {
+            radix_might_contain_substring(&p, cp, &cp_mask, is_delta16, needle)
+        }),
+        ResidualLayout::Symbol { symbol_table, .. } => fp.with_symbol_table(symbol_table, |t| {
+            cp_mask.union(*t.present_bytes()).covers(needle, false)
+        }),
         _ => true,
     }
 }
@@ -517,58 +479,12 @@ fn clean_radix_matches(
     match parsed {
         ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(bytes),
         ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(bytes),
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } if is_delta16 => bytes
+            .iter()
+            .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte_case::<false>(b)),
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            if is_delta16 {
-                bytes
-                    .iter()
-                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte_case::<false>(b))
-            } else {
-                skel_direct(skeleton, alphabet, bytes)
-            }
+            skel_direct(skeleton, alphabet, bytes)
         }
-    }
-}
-
-#[inline]
-fn clean_radix_has_byte(parsed: &ParsedRadixMeta, b: u8) -> bool {
-    clean_radix_matches(parsed, true, &[b], |_, _, _| unreachable!())
-}
-
-#[inline]
-fn clean_radix_body_matches(
-    parsed: &ParsedRadixMeta,
-    is_delta16: bool,
-    body: &[u8],
-    is_prefix: bool,
-) -> bool {
-    clean_radix_matches(parsed, is_delta16, body, |skeleton, alphabet, b| {
-        if is_prefix {
-            skeleton.matches_prefix(b, alphabet)
-        } else {
-            b.is_empty() || skeleton.matches_row(b, alphabet)
-        }
-    })
-}
-
-/// True iff the set of all strings starting with non-empty `prefix` (`[prefix, next_prefix_ub)`)
-/// has non-empty intersection with `(lower, upper)`.
-fn prefix_domain_overlaps_range(prefix: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
-    let upper_ok = match upper {
-        Bound::Unbounded => true,
-        Bound::Included(hi) => prefix <= hi,
-        Bound::Excluded(hi) => prefix < hi,
-    };
-    if !upper_ok {
-        return false;
-    }
-    let mut ub_buf = Vec::new();
-    let Some(hi_cp) = next_prefix_upper_bound(prefix, &mut ub_buf) else {
-        // `prefix` is all `0xFF` bytes: strings starting with `prefix` are unbounded above.
-        return true;
-    };
-    match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) | Bound::Excluded(lo) => lo < hi_cp,
     }
 }
 
@@ -583,12 +499,12 @@ fn bounds_overlap_min_max(
         Bound::Included(lo) => max_val >= lo,
         Bound::Excluded(lo) => max_val > lo,
     };
-    let upper_ok = match upper {
-        Bound::Unbounded => true,
-        Bound::Included(hi) => min_val <= hi,
-        Bound::Excluded(hi) => min_val < hi,
-    };
-    lower_ok && upper_ok
+    lower_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => min_val <= hi,
+            Bound::Excluded(hi) => min_val < hi,
+        }
 }
 
 fn radix_might_contain_substring(
@@ -598,142 +514,26 @@ fn radix_might_contain_substring(
     is_delta16: bool,
     needle: &[u8],
 ) -> bool {
-    if !cp.is_empty() {
-        if cp.len() >= needle.len() && cp.windows(needle.len()).any(|w| w == needle) {
-            return true;
-        }
-        if let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = parsed
-            && !is_delta16
-        {
-            if skeleton.might_contain_substring(needle, alphabet) {
-                return true;
-            }
-            // Check cross-boundary matches `cp[cp.len() - k..] || skeleton[..needle.len() - k]`.
-            let max_k = cp.len().min(needle.len() - 1);
-            return (1..=max_k).any(|k| {
+    if cp.is_empty() {
+        return clean_radix_matches(parsed, is_delta16, needle, |skel, alpha, b| {
+            skel.might_contain_substring(b, alpha)
+        });
+    }
+    if cp.len() >= needle.len() && cp.windows(needle.len()).any(|w| w == needle) {
+        return true;
+    }
+    if let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = parsed
+        && !is_delta16
+    {
+        let max_k = cp.len().min(needle.len() - 1);
+        return skeleton.might_contain_substring(needle, alphabet)
+            || (1..=max_k).any(|k| {
                 cp[cp.len() - k..] == needle[..k] && skeleton.matches_prefix(&needle[k..], alphabet)
             });
-        }
-        return needle
-            .iter()
-            .all(|&b| cp_mask.contains(b) || clean_radix_has_byte(parsed, b));
     }
-    clean_radix_matches(parsed, is_delta16, needle, |skeleton, alphabet, b| {
-        skeleton.might_contain_substring(b, alphabet)
+    needle.iter().all(|&b| {
+        cp_mask.contains(b) || clean_radix_matches(parsed, true, &[b], |_, _, _| unreachable!())
     })
-}
-
-/// First 8 bytes of `slice` as a big-endian `u64` (zero-padded on the right when `slice.len() < 8`).
-///
-/// Exact order-preserving prefix key: `head(a) < head(b)` strictly implies `a < b`, and
-/// `head(a) > head(b)` strictly implies `a > b` (even with embedded `0x00` bytes and short slices).
-#[inline(always)]
-fn head_u64_be(slice: &[u8]) -> u64 {
-    if let Some(chunk) = slice.first_chunk::<8>() {
-        u64::from_be_bytes(*chunk)
-    } else {
-        let mut buf = [0u8; 8];
-        buf[..slice.len()].copy_from_slice(slice);
-        u64::from_be_bytes(buf)
-    }
-}
-
-struct MinMaxTracker {
-    min_val: Vec<u8>,
-    max_val: Vec<u8>,
-    min_head: u64,
-    max_head: u64,
-    has_any: bool,
-}
-
-impl MinMaxTracker {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            min_val: Vec::new(),
-            max_val: Vec::new(),
-            min_head: 0,
-            max_head: 0,
-            has_any: false,
-        }
-    }
-
-    #[inline(always)]
-    fn update(&mut self, slice: &[u8]) {
-        let head = head_u64_be(slice);
-        if !self.has_any {
-            self.min_val.extend_from_slice(slice);
-            self.max_val.extend_from_slice(slice);
-            self.min_head = head;
-            self.max_head = head;
-            self.has_any = true;
-            return;
-        }
-        if head > self.min_head && head < self.max_head {
-            return;
-        }
-        if head < self.min_head || (head == self.min_head && slice < self.min_val.as_slice()) {
-            self.min_val.clear();
-            self.min_val.extend_from_slice(slice);
-            self.min_head = head;
-        }
-        if head > self.max_head || (head == self.max_head && slice > self.max_val.as_slice()) {
-            self.max_val.clear();
-            self.max_val.extend_from_slice(slice);
-            self.max_head = head;
-        }
-    }
-
-    #[inline]
-    fn finish_with_prefix(
-        self,
-        cp: &[u8],
-        has_empty_row: bool,
-        has_cp_only: bool,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
-        if !self.has_any && !has_empty_row && !has_cp_only {
-            return None;
-        }
-        if cp.is_empty() {
-            let min = if has_empty_row || has_cp_only {
-                Vec::new()
-            } else {
-                self.min_val
-            };
-            let max = if self.has_any {
-                self.max_val
-            } else {
-                Vec::new()
-            };
-            return Some((min, max));
-        }
-        let prepend = |body: Vec<u8>| -> Vec<u8> {
-            let mut out = Vec::with_capacity(cp.len() + body.len());
-            out.extend_from_slice(cp);
-            out.extend_from_slice(&body);
-            out
-        };
-        let min = if has_empty_row {
-            Vec::new()
-        } else if has_cp_only {
-            cp.to_vec()
-        } else {
-            prepend(self.min_val)
-        };
-        let max = if self.has_any {
-            prepend(self.max_val)
-        } else if has_cp_only {
-            cp.to_vec()
-        } else {
-            Vec::new()
-        };
-        Some((min, max))
-    }
-
-    #[inline]
-    fn into_pair(self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.has_any.then_some((self.min_val, self.max_val))
-    }
 }
 
 /// Explicitly scan valid rows to compute exact `(min, max)` bounds.
@@ -748,23 +548,7 @@ pub(super) fn compute_min_max(page: FrsePage<'_>) -> Option<(Vec<u8>, Vec<u8>)> 
         PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
             Some((Vec::new(), Vec::new()))
         }
-        PageKind::Framed(fp) => {
-            if fp.layout.delta16_prefix_lens().is_none() {
-                match fp.layout.residuals {
-                    ResidualLayout::Raw { payload } => {
-                        return compute_min_max_direct_raw(fp, payload);
-                    }
-                    ResidualLayout::Symbol {
-                        symbol_table,
-                        payload,
-                    } => {
-                        return compute_min_max_direct_symbol(fp, symbol_table, payload);
-                    }
-                    _ => {}
-                }
-            }
-            compute_min_max_framed_fallback(page, row_count)
-        }
+        PageKind::Framed(_) => compute_min_max_framed(page, row_count),
     }
 }
 
@@ -773,38 +557,27 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
     if dict_count == 0 {
         return None;
     }
-    let ids_view = wd
+    let ids = wd
         .ids_view()
         .expect("validated WholeDictionary DICT_IDS section");
     let row_count = wd.page.row_count() as usize;
     let validity = wd.page.page_validity();
-    let mut min_id = u32::MAX;
-    let mut max_id = 0u32;
-    let mut found = false;
+    let (mut min_id, mut max_id, mut found) = (u32::MAX, 0u32, false);
     let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-    for g in 0..ids_view.group_count() {
-        let vword = validity.word(g, row_count);
-        if vword == 0 {
+    for g in 0..ids.group_count() {
+        let mut mask = validity.word(g, row_count);
+        if mask == 0 {
             continue;
         }
-        let glen = ids_view.unpack_group(g, &mut id_buf);
-        if matches!(validity, PageValidity::AllValid) {
-            for &id in &id_buf[..glen] {
-                min_id = min_id.min(id);
-                max_id = max_id.max(id);
-            }
-            found |= glen > 0;
-        } else {
-            let mut mask = vword;
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let id = id_buf[lane];
-                min_id = min_id.min(id);
-                max_id = max_id.max(id);
-                found = true;
-            }
+        let glen = ids.unpack_group(g, &mut id_buf);
+        let (mut lo, mut hi) = (min_id, max_id);
+        while mask != 0 {
+            let id = id_buf[mask.trailing_zeros() as usize];
+            (lo, hi) = (lo.min(id), hi.max(id));
+            mask &= mask - 1;
         }
+        let _ = glen;
+        (min_id, max_id, found) = (lo, hi, true);
         if found && min_id == 0 && max_id == dict_count - 1 {
             break;
         }
@@ -812,226 +585,41 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
     if !found {
         return None;
     }
-    let dict_page = wd.dict_page();
-    let mut min_val = Vec::new();
-    let mut max_val = Vec::new();
-    PageDecoder::new(dict_page)
-        .row(min_id, &mut min_val)
+    let dec = PageDecoder::new(wd.dict_page());
+    let (mut min_val, mut max_val) = (Vec::new(), Vec::new());
+    dec.row(min_id, &mut min_val)
         .expect("validated WholeDictionary min_id is in bounds");
-    PageDecoder::new(dict_page)
-        .row(max_id, &mut max_val)
+    dec.row(max_id, &mut max_val)
         .expect("validated WholeDictionary max_id is in bounds");
     Some((min_val, max_val))
 }
 
-fn compute_min_max_direct_raw(
-    fp: FramedPage<'_>,
-    payload: super::layout::SectionSpan,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let row_count = fp.num_rows() as usize;
-    let row_lens = fp.row_lens().expect("validated Direct+Raw ROW_LENS");
-    let raw_view = fp.raw_view(payload).expect("validated Direct+Raw payload");
-    let cp = fp.const_prefix();
-    let validity = fp.validity();
-    let mut tracker = MinMaxTracker::new();
-    let mut has_empty_row = false;
-    let mut has_cp_only = false;
-
-    if cp.is_empty()
-        && let Some(clen) = row_lens.constant_value()
-    {
-        let stride = clen as usize;
-        if stride == 0 {
-            return Some((Vec::new(), Vec::new()));
-        }
-        if matches!(validity, PageValidity::AllValid) {
-            for slice in raw_view.data.chunks_exact(stride).take(row_count) {
-                tracker.update(slice);
-            }
-        } else {
-            let num_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
-            for g in 0..num_groups {
-                let mut mask = validity.word(g, row_count);
-                let base = g * PACKED_GROUP_SIZE;
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let off = (base + lane) * stride;
-                    tracker.update(&raw_view.data[off..off + stride]);
-                }
-            }
-        }
-        return tracker.into_pair();
-    }
-
-    let mut gbuf = GroupLens::new();
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    for g in 0..row_lens.group_count() {
-        let mut mask = validity.word(g, row_count);
-        if mask == 0 {
-            continue;
-        }
-        let _ = raw_view.unpack_group_offsets(g, row_lens, None, &mut gbuf, &mut raw_offs);
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let start = raw_offs[lane];
-            let end = raw_offs[lane + 1];
-            if start == end {
-                if gbuf.rlens[lane] == 0 {
-                    has_empty_row = true;
-                } else {
-                    has_cp_only = true;
-                }
-            } else {
-                tracker.update(&raw_view.data[start..end]);
-            }
-        }
-    }
-    tracker.finish_with_prefix(cp, has_empty_row, has_cp_only)
-}
-
-#[inline(always)]
-fn tok0_strictly_between(
-    table: &SymbolTable,
-    is_u8: bool,
-    stream: &[u8],
-    tstart: usize,
-    tracker: &MinMaxTracker,
-) -> bool {
-    let tok0 = if is_u8 {
-        usize::from(stream[tstart])
-    } else {
-        read_u12_token(stream, tstart)
-    };
-    let p = table.any_phrase(tok0);
-    // Hot per-row min/max filter: debug-only guard for non-empty tracker bounds and phrase.
-    debug_assert!(
-        tracker.has_any
-            && !tracker.min_val.is_empty()
-            && !tracker.max_val.is_empty()
-            && !p.is_empty(),
-        "tok0_strictly_between requires non-empty tracker bounds and phrase"
-    );
-    let b0 = p[0];
-    if b0 > tracker.min_val[0] && b0 < tracker.max_val[0] {
-        return true;
-    }
-    let min_check = p.len().min(tracker.min_val.len());
-    let max_check = p.len().min(tracker.max_val.len());
-    p[..min_check] > tracker.min_val[..min_check] && p[..max_check] < tracker.max_val[..max_check]
-}
-
-fn compute_min_max_direct_symbol(
-    fp: FramedPage<'_>,
-    symbol_table: super::layout::SectionSpan,
-    payload: super::layout::SectionSpan,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let row_count = fp.num_rows() as usize;
-    let row_lens = fp.row_lens().expect("validated Direct+Symbol ROW_LENS");
-    let sym_view = fp
-        .symbol_view(payload)
-        .expect("validated Direct+Symbol RESIDUALS");
-    let cp = fp.const_prefix();
-    let cp_len = fp.cp_len();
-    let cp_allows_empty = fp.layout.header.const_prefix_allows_empty();
-    let validity = fp.validity();
-
-    fp.with_symbol_table(symbol_table, |table| {
-        let is_u8 = matches!(table.width(), SymbolWidth::U8);
-        let stream = sym_view.stream;
-        let mut tracker = MinMaxTracker::new();
-        let mut has_empty_row = false;
-        let mut has_cp_only = false;
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        let mut rlens = [0u32; PACKED_GROUP_SIZE];
-        let mut row_buf = Vec::new();
-
-        for group_idx in 0..sym_view.tok_index.group_count() {
-            let mut mask = validity.word(group_idx, row_count);
-            if mask == 0 {
-                continue;
-            }
-            let _ = sym_view.unpack_group_tok_offsets(group_idx, &mut tok_offs);
-            let mut rlens_unpacked = false;
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let tok_start = tok_offs[lane];
-                let tok_end = tok_offs[lane + 1];
-                if tok_start == tok_end {
-                    match (cp.is_empty(), cp_allows_empty) {
-                        (true, _) => has_empty_row = true,
-                        (false, false) => has_cp_only = true,
-                        (false, true) => {
-                            if !rlens_unpacked {
-                                let _ = row_lens.unpack_group(group_idx, &mut rlens);
-                                rlens_unpacked = true;
-                            }
-                            has_empty_row |= rlens[lane] == 0;
-                            has_cp_only |= rlens[lane] != 0;
-                        }
-                    }
-                    continue;
-                }
-                if tracker.has_any
-                    && tok0_strictly_between(table, is_u8, stream, tok_start, &tracker)
-                {
-                    continue;
-                }
-                if !rlens_unpacked {
-                    let _ = row_lens.unpack_group(group_idx, &mut rlens);
-                    rlens_unpacked = true;
-                }
-                let body_len = RawPayloadView::row_res_len(rlens[lane], cp_len, 0);
-                if row_buf.len() < body_len {
-                    row_buf.resize(body_len, 0);
-                }
-                let written = table.decode_random_access_tokens(
-                    stream,
-                    tok_start..tok_end,
-                    &mut row_buf[..body_len],
-                );
-                tracker.update(&row_buf[..written]);
-            }
-        }
-        tracker.finish_with_prefix(cp, has_empty_row, has_cp_only)
-    })
-}
-
-fn compute_min_max_framed_fallback(
-    page: FrsePage<'_>,
-    row_count: usize,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+fn compute_min_max_framed(page: FrsePage<'_>, row_count: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     const TILE_ROWS: u32 = 256;
     let validity = page.page_validity();
     let total_rows = page.row_count();
-    let mut data = Vec::new();
-    let mut offsets = Vec::new();
-    let mut tracker = MinMaxTracker::new();
+    let (mut data, mut offsets) = (Vec::new(), Vec::new());
+    let mut bounds: Option<(Vec<u8>, Vec<u8>)> = None;
     let mut tile_start = 0u32;
     while tile_start < total_rows {
         let tile_end = tile_start.saturating_add(TILE_ROWS).min(total_rows);
         PageDecoder::new(page)
             .range(tile_start..tile_end, &mut data, &mut offsets)
             .expect("validated framed page tile range is in bounds");
-        let tile_len = (tile_end - tile_start) as usize;
-        if matches!(validity, PageValidity::AllValid) {
-            for local in 0..tile_len {
-                let slice = &data[offsets[local] as usize..offsets[local + 1] as usize];
-                tracker.update(slice);
+        for local in 0..(tile_end - tile_start) as usize {
+            let r = tile_start as usize + local;
+            if r >= row_count || !validity.is_valid(r) {
+                continue;
             }
-        } else {
-            for local in 0..tile_len {
-                let r = tile_start as usize + local;
-                if r >= row_count || !validity.is_valid(r) {
-                    continue;
-                }
-                let slice = &data[offsets[local] as usize..offsets[local + 1] as usize];
-                tracker.update(slice);
+            let slice = &data[offsets[local] as usize..offsets[local + 1] as usize];
+            match &mut bounds {
+                None => bounds = Some((slice.to_vec(), slice.to_vec())),
+                Some((min_v, _)) if slice < min_v.as_slice() => slice.clone_into(min_v),
+                Some((_, max_v)) if slice > max_v.as_slice() => slice.clone_into(max_v),
+                Some(_) => {}
             }
         }
         tile_start = tile_end;
     }
-    tracker.into_pair()
+    bounds
 }

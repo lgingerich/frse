@@ -18,17 +18,29 @@ use crate::util::{low_u32, narrow, u64_to_usize};
 /// `BITMAP_WORD_BITS`).
 pub(crate) const PACKED_GROUP_SIZE: usize = 64;
 
-/// Byte length of the `payload_len: u32 LE` header that precedes the groups of a packed array
-/// holding more than [`PACKED_GROUP_SIZE`] values.
-const PACKED_PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
-
-/// Special `bit_width` tag (`62`, out of range of dense `0..=32`) indicating a run of `k >= 2`
-/// consecutive constant (`bit_width == 0`) groups sharing the same `value_min`.
-const CONSTANT_RUN_BIT_WIDTH_TAG: u8 = 62;
-
 /// Special `bit_width` tag (`63`, out of range of dense `0..=32`) indicating a Sparse FOR
-/// mini-block.
+/// mini-block group (lane indices + non-zero deltas).
 const SPARSE_GROUP_BIT_WIDTH_TAG: u8 = 63;
+
+/// Exact payload bytes (after `header` + `value_min`) of a Sparse FOR group:
+/// `[exception_count: u8, bit_width: u8, lane_indices: [u8; k], packed_deltas: ceil(k * bw / 8)]`.
+#[inline]
+#[must_use]
+const fn sparse_group_payload_bytes(exception_count: usize, bit_width: usize) -> usize {
+    2 + exception_count + (exception_count * bit_width).div_ceil(8)
+}
+
+/// Whether a group of `group_len` values with `exception_count` non-minimum values at `bit_width`
+/// bits canonically uses Sparse FOR (strictly smaller than Dense FOR).
+#[inline]
+#[must_use]
+const fn sparse_is_canonical(group_len: usize, exception_count: usize, bit_width: u32) -> bool {
+    bit_width > 0
+        && exception_count > 0
+        && exception_count < group_len
+        && sparse_group_payload_bytes(exception_count, bit_width as usize)
+            < (group_len * bit_width as usize).div_ceil(8)
+}
 
 /// Byte sink shared by `to_bytes()` (`Vec<u8>`) and exact byte counting ([`CountingSink`]).
 pub(crate) trait WireSink {
@@ -37,26 +49,6 @@ pub(crate) trait WireSink {
 
     /// Total bytes written (or counted) so far; writers use it to assert their exact sizes.
     fn written_bytes(&self) -> u64;
-
-    /// Returns `true` if this sink only counts serialized bytes and ignores byte contents.
-    #[inline]
-    fn is_counting(&self) -> bool {
-        false
-    }
-
-    /// Advance a counting sink by `len` bytes without materializing the payload.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a sink that materializes bytes: callers must check [`Self::is_counting`] first,
-    /// or the written bytes would drift from the counted size.
-    #[inline]
-    fn skip_bytes(&mut self, _len: usize) {
-        assert!(
-            self.is_counting(),
-            "skip_bytes is only valid on a counting sink; callers check is_counting() first"
-        );
-    }
 
     #[inline]
     fn write_u16_le(&mut self, value: u16) {
@@ -73,37 +65,13 @@ pub(crate) trait WireSink {
         self.extend_bytes(&value.to_le_bytes());
     }
 
-    /// Write an unsigned `u32` in canonical LEB128 varint encoding (`1..=5` bytes).
     #[inline]
     fn write_varint_u32(&mut self, mut value: u32) {
         while value >= 0x80 {
-            self.push_byte(narrow::<u8, _>(value & 0x7F) | 0x80);
+            self.push_byte(narrow::<u8, _>((value & 0x7F) | 0x80));
             value >>= 7;
         }
         self.push_byte(narrow(value));
-    }
-
-    /// Reserve 4 bytes for a little-endian `u32` that will be filled in later via
-    /// [`Self::patch_u32_le`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on sinks that do not support random-access patching (counting sinks check
-    /// [`Self::is_counting`] first).
-    #[inline]
-    fn reserve_u32_le(&mut self) -> usize {
-        unreachable!("reserve_u32_le is only valid on a patchable WireSink such as Vec<u8>");
-    }
-
-    /// Overwrite the 4-byte little-endian `u32` previously reserved at `pos` by
-    /// [`Self::reserve_u32_le`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on sinks that do not support patching, or if `pos` is out of bounds.
-    #[inline]
-    fn patch_u32_le(&mut self, _pos: usize, _value: u32) {
-        unreachable!("patch_u32_le is only valid on a patchable WireSink such as Vec<u8>");
     }
 }
 
@@ -121,18 +89,6 @@ impl WireSink for Vec<u8> {
     #[inline]
     fn written_bytes(&self) -> u64 {
         self.len() as u64
-    }
-
-    #[inline]
-    fn reserve_u32_le(&mut self) -> usize {
-        let pos = self.len();
-        self.extend_from_slice(&[0u8; size_of::<u32>()]);
-        pos
-    }
-
-    #[inline]
-    fn patch_u32_le(&mut self, pos: usize, value: u32) {
-        self[pos..pos + size_of::<u32>()].copy_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -157,16 +113,6 @@ impl WireSink for CountingSink {
     fn written_bytes(&self) -> u64 {
         self.bytes_count
     }
-
-    #[inline]
-    fn is_counting(&self) -> bool {
-        true
-    }
-
-    #[inline]
-    fn skip_bytes(&mut self, len: usize) {
-        self.bytes_count += len as u64;
-    }
 }
 
 /// Bounds-checked cursor over a serialized byte buffer.
@@ -185,11 +131,6 @@ impl<'a> WireReader<'a> {
     #[inline]
     pub(crate) fn position(&self) -> usize {
         u64_to_usize(self.offset)
-    }
-
-    #[inline]
-    fn slice_from(&self, start: usize) -> &'a [u8] {
-        &self.bytes[start..self.position()]
     }
 
     #[inline]
@@ -228,11 +169,38 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
+    pub(crate) fn read_rest(&mut self) -> &'a [u8] {
+        let start = self.position();
+        self.offset = self.bytes.len() as u64;
+        &self.bytes[start..]
+    }
+
+    /// Read a canonical LEB128 `u32` varint (rejecting overflow and overlong encodings).
+    #[inline]
+    pub(crate) fn read_varint_u32(&mut self) -> Result<u32, FrseError> {
+        let mut val = 0u32;
+        let mut shift = 0u32;
+        for _ in 0..5 {
+            let b = self.read_u8()?;
+            FrseError::ensure_corrupt(!(shift == 28 && (b & 0xF0) != 0), "varint overflows u32")?;
+            val |= u32::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                FrseError::ensure_corrupt(!(shift > 0 && b == 0), "non-canonical overlong varint")?;
+                return Ok(val);
+            }
+            shift += 7;
+        }
+        Err(FrseError::CorruptBlock {
+            detail: "varint exceeds 5 bytes",
+        })
+    }
+
+    #[inline]
     pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], FrseError> {
-        let slice = self.read_bytes(N)?;
-        let mut array = [0u8; N];
-        array.copy_from_slice(slice);
-        Ok(array)
+        Ok(*self
+            .read_bytes(N)?
+            .first_chunk::<N>()
+            .expect("read_bytes guarantees exact length N"))
     }
 
     #[inline]
@@ -254,39 +222,6 @@ impl<'a> WireReader<'a> {
     #[inline]
     pub(crate) fn read_u64_le(&mut self) -> Result<u64, FrseError> {
         Ok(u64::from_le_bytes(self.read_array::<8>()?))
-    }
-
-    /// Read a canonical unsigned LEB128 `u32` varint (`1..=5` bytes), rejecting overlong
-    /// encodings and 32-bit overflow.
-    #[inline]
-    fn read_varint_u32(&mut self) -> Result<u32, FrseError> {
-        let first = self.read_u8()?;
-        if first < 0x80 {
-            return Ok(u32::from(first));
-        }
-        let mut value = u32::from(first & 0x7F);
-        let mut shift = 7u32;
-        loop {
-            let byte = self.read_u8()?;
-            if shift == 28 {
-                if byte == 0 || byte > 0x0F {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "invalid or overflowing varint u32",
-                    });
-                }
-                return Ok(value | (u32::from(byte) << 28));
-            }
-            if byte < 0x80 {
-                if byte == 0 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "non-canonical overlong varint u32",
-                    });
-                }
-                return Ok(value | (u32::from(byte) << shift));
-            }
-            value |= u32::from(byte & 0x7F) << shift;
-            shift += 7;
-        }
     }
 
     /// Ensure all bytes in the input buffer have been consumed.
@@ -333,14 +268,11 @@ impl<'a> WireReader<'a> {
 /// Canonical 2-bit base-width code for a group minimum `value_min`.
 #[inline]
 const fn value_min_code_of(value_min: u32) -> u8 {
-    if value_min == 0 {
-        0
-    } else if value_min < 256 {
-        1
-    } else if value_min < 65_536 {
-        2
-    } else {
-        3
+    match value_min {
+        0 => 0,
+        1..=255 => 1,
+        256..=65_535 => 2,
+        _ => 3,
     }
 }
 
@@ -348,13 +280,7 @@ const fn value_min_code_of(value_min: u32) -> u8 {
 #[inline]
 const fn value_min_code_bytes(value_min_code: u8) -> usize {
     assert!(value_min_code <= 3, "value_min_code is a 2-bit field");
-    match value_min_code {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => 4,
-        _ => panic!("value_min_code <= 3 is asserted above"),
-    }
+    [0, 1, 2, 4][value_min_code as usize]
 }
 
 /// Minimal bit width (`0..=32`) able to represent `delta_max`.
@@ -386,96 +312,6 @@ pub(crate) const fn packed_group_wire_len(group_len: usize, values: RangeInclusi
     assert!(value_min <= value_max, "the group range is non-empty");
     let bit_width = delta_bit_width(value_max - value_min) as usize;
     1 + value_min_code_bytes(value_min_code_of(value_min)) + (group_len * bit_width).div_ceil(8)
-}
-
-/// Exact payload bytes (after `header` + `value_min`) of a Sparse FOR group with `exception_count`
-/// non-min elements packed at `bit_width` bits each (`k: u8`, `bit_width: u8`, `k` lane indices,
-/// `ceil(k * bit_width / 8)` deltas).
-#[inline]
-#[must_use]
-const fn sparse_group_payload_bytes(exception_count: usize, bit_width: usize) -> usize {
-    2 + exception_count + (exception_count * bit_width).div_ceil(8)
-}
-
-/// Whether a group of `group_len` values with `exception_count` non-minimum values at `bit_width`
-/// bits must use Sparse FOR: the writer chooses Sparse FOR exactly when this holds, and the reader
-/// rejects a sparse group for which it does not.
-#[inline]
-const fn sparse_is_canonical(group_len: usize, exception_count: usize, bit_width: u32) -> bool {
-    if bit_width == 0 {
-        return false;
-    }
-    if exception_count == 0 {
-        return false;
-    }
-    if exception_count >= group_len {
-        return false;
-    }
-    let dense_payload = (group_len * bit_width as usize).div_ceil(8);
-    sparse_group_payload_bytes(exception_count, bit_width as usize) < dense_payload
-}
-
-/// What sets one group's canonical wire size: its value range and how many of its values differ
-/// from the minimum (the exceptions a Sparse FOR group stores).
-#[derive(Clone, Copy, Debug)]
-struct GroupStats {
-    value_min: u32,
-    value_max: u32,
-    /// Values `!= value_min` (`0..=PACKED_GROUP_SIZE`).
-    exception_count: u32,
-}
-
-impl GroupStats {
-    /// Statistics of one group of `1..=PACKED_GROUP_SIZE` values.
-    #[inline]
-    fn of(values: &[u32]) -> Self {
-        assert!(
-            (1..=PACKED_GROUP_SIZE).contains(&values.len()),
-            "a packed group holds 1..=PACKED_GROUP_SIZE values"
-        );
-        let mut value_min = values[0];
-        let mut value_max = values[0];
-        for &value in &values[1..] {
-            value_min = value_min.min(value);
-            value_max = value_max.max(value);
-        }
-        let exception_count = if value_min == value_max {
-            0
-        } else {
-            values.iter().filter(|&&value| value != value_min).count()
-        };
-        Self {
-            value_min,
-            value_max,
-            exception_count: narrow(exception_count),
-        }
-    }
-
-    /// Exact canonical wire bytes (dense OR sparse, whichever is strictly smaller) of a group of
-    /// `group_len` values with these statistics.
-    #[inline]
-    #[must_use]
-    const fn wire_len(self, group_len: usize) -> usize {
-        let (value_min, value_max) = (self.value_min, self.value_max);
-        let exception_count = self.exception_count as usize;
-        assert!(value_min <= value_max, "the group range is non-empty");
-        assert!(
-            exception_count <= group_len,
-            "exceptions are a subset of the group's values"
-        );
-        if value_min == value_max {
-            assert!(
-                exception_count == 0,
-                "a constant group has no non-minimum values"
-            );
-        }
-        let bit_width = delta_bit_width(value_max - value_min);
-        let base_bytes = 1 + value_min_code_bytes(value_min_code_of(value_min));
-        if sparse_is_canonical(group_len, exception_count, bit_width) {
-            return base_bytes + sparse_group_payload_bytes(exception_count, bit_width as usize);
-        }
-        base_bytes + (group_len * bit_width as usize).div_ceil(8)
-    }
 }
 
 /// Values a packed array stores, handed to the writers and estimators one group at a time as
@@ -544,125 +380,42 @@ impl PackedValues for PackedLens<'_> {
     }
 }
 
-/// Value ranges of the consecutive groups of a `count`-value packed array.
-fn group_ranges(count: usize) -> impl Iterator<Item = Range<usize>> {
-    (0..count)
-        .step_by(PACKED_GROUP_SIZE)
-        .map(move |start| start..count.min(start + PACKED_GROUP_SIZE))
-}
-
-#[cfg(test)]
-fn packed_u32_slice_wire_len(values: &[u32]) -> usize {
-    let mut sink = CountingSink::default();
-    write_packed(values, &mut sink);
-    u64_to_usize(sink.written_bytes())
-}
-
-/// Bit-pack `deltas` (`0..=64` values, each guaranteed to fit in `bit_width` bits by caller)
+/// Bit-pack `values` (`0..=64` values, each guaranteed to fit in `bit_width` bits by caller)
 /// LSB-first into `out`.
-fn write_packed_deltas(deltas: &[u32], bit_width: u8, out: &mut impl WireSink) {
-    let count = deltas.len();
-    match bit_width {
-        0 => {}
-        8 => {
-            let mut buffer = [0u8; PACKED_GROUP_SIZE];
-            for (target, &delta) in buffer[..count].iter_mut().zip(deltas.iter()) {
-                *target = delta.to_le_bytes()[0];
-            }
-            out.extend_bytes(&buffer[..count]);
-        }
-        16 => {
-            let mut buffer = [0u8; PACKED_GROUP_SIZE * 2];
-            for (dst, &delta) in buffer[..count * 2]
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(deltas.iter())
-            {
-                let le = delta.to_le_bytes();
-                dst[0] = le[0];
-                dst[1] = le[1];
-            }
-            out.extend_bytes(&buffer[..count * 2]);
-        }
-        32 => {
-            let mut buffer = [0u8; PACKED_GROUP_SIZE * 4];
-            for (index, &delta) in deltas.iter().enumerate() {
-                buffer[index * 4..index * 4 + 4].copy_from_slice(&delta.to_le_bytes());
-            }
-            out.extend_bytes(&buffer[..count * 4]);
-        }
-        _ => {
-            let bit_width_u32 = u32::from(bit_width);
-            let mut bit_buffer = 0u64;
-            let mut bits_in_buffer = 0u32;
-            let mut buffer = [0u8; PACKED_GROUP_SIZE * 4];
-            let mut out_len = 0usize;
-            for &delta in deltas {
-                bit_buffer |= u64::from(delta) << bits_in_buffer;
-                bits_in_buffer += bit_width_u32;
-                while bits_in_buffer >= 8 {
-                    buffer[out_len] = (bit_buffer & 0xFF) as u8;
-                    out_len += 1;
-                    bit_buffer >>= 8;
-                    bits_in_buffer -= 8;
-                }
-            }
-            if bits_in_buffer > 0 {
-                buffer[out_len] = (bit_buffer & 0xFF) as u8;
-                out_len += 1;
-            }
-            assert_eq!(
-                out_len,
-                (count * usize::from(bit_width)).div_ceil(8),
-                "the bit packer emits exactly ceil(count * bit_width / 8) bytes"
-            );
-            out.extend_bytes(&buffer[..out_len]);
+pub(crate) fn pack_lsb_u32(values: &[u32], bit_width: u8, out: &mut impl WireSink) {
+    let count = values.len();
+    assert!(
+        count <= PACKED_GROUP_SIZE,
+        "pack_lsb_u32 handles at most PACKED_GROUP_SIZE values"
+    );
+    if bit_width == 0 || count == 0 {
+        return;
+    }
+    let bit_width_u32 = u32::from(bit_width);
+    let mut bit_buffer = 0u64;
+    let mut bits_in_buffer = 0u32;
+    let mut buffer = [0u8; PACKED_GROUP_SIZE * 4];
+    let mut out_len = 0usize;
+    for &val in values {
+        bit_buffer |= u64::from(val) << bits_in_buffer;
+        bits_in_buffer += bit_width_u32;
+        while bits_in_buffer >= 8 {
+            buffer[out_len] = (bit_buffer & 0xFF) as u8;
+            out_len += 1;
+            bit_buffer >>= 8;
+            bits_in_buffer -= 8;
         }
     }
-}
-
-/// Exact unsigned LEB128 wire byte count for a `usize` guaranteed `<= u32::MAX`.
-#[inline]
-const fn varint_usize_len(value: usize) -> usize {
-    if value < (1 << 7) {
-        1
-    } else if value < (1 << 14) {
-        2
-    } else if value < (1 << 21) {
-        3
-    } else if value < (1 << 28) {
-        4
-    } else {
-        5
+    if bits_in_buffer > 0 {
+        buffer[out_len] = (bit_buffer & 0xFF) as u8;
+        out_len += 1;
     }
-}
-
-/// Whether a run of `run_groups` consecutive constant (`bit_width == 0`) groups with the same
-/// `value_min` (encoded in `value_min_code`) must use `CONSTANT_RUN_BIT_WIDTH_TAG`: the writer
-/// chooses a constant run iff it is strictly smaller than writing `run_groups` separate constant
-/// groups.
-#[inline]
-const fn constant_run_is_canonical(value_min_code: u8, run_groups: usize) -> bool {
-    if run_groups < 2 || run_groups - 2 > u32::MAX as usize {
-        return false;
-    }
-    let single = 1 + value_min_code_bytes(value_min_code);
-    let run_wire = single + varint_usize_len(run_groups - 2);
-    run_wire < run_groups * single
-}
-
-/// Exact canonical wire bytes of `run_groups` (`>= 1`) consecutive constant groups sharing
-/// `value_min`.
-#[inline]
-const fn const_run_wire_len(value_min: u32, run_groups: usize) -> usize {
-    let code = value_min_code_of(value_min);
-    let single = 1 + value_min_code_bytes(code);
-    if constant_run_is_canonical(code, run_groups) {
-        single + varint_usize_len(run_groups - 2)
-    } else {
-        run_groups * single
-    }
+    assert_eq!(
+        out_len,
+        (count * usize::from(bit_width)).div_ceil(8),
+        "the bit packer emits exactly ceil(count * bit_width / 8) bytes"
+    );
+    out.extend_bytes(&buffer[..out_len]);
 }
 
 /// Write `value_min` using its canonical 2-bit `value_min_code`.
@@ -676,22 +429,6 @@ fn write_value_min(value_min: u32, value_min_code: u8, out: &mut impl WireSink) 
     }
 }
 
-/// Write `run_groups` (`>= 1`) consecutive constant groups sharing `value_min` in canonical form.
-fn write_const_run(value_min: u32, run_groups: usize, out: &mut impl WireSink) {
-    let code = value_min_code_of(value_min);
-    if constant_run_is_canonical(code, run_groups) {
-        out.push_byte((code << 6) | CONSTANT_RUN_BIT_WIDTH_TAG);
-        write_value_min(value_min, code, out);
-        out.write_varint_u32(narrow(run_groups - 2));
-    } else {
-        let header = code << 6;
-        for _ in 0..run_groups {
-            out.push_byte(header);
-            write_value_min(value_min, code, out);
-        }
-    }
-}
-
 /// Write a single constant (`bit_width == 0`) FOR mini-block group whose every element equals
 /// `value` into `out` in `O(1)` time.
 #[inline]
@@ -701,46 +438,17 @@ pub(super) fn write_constant_packed_group(value: u32, out: &mut impl WireSink) {
     write_value_min(value, code, out);
 }
 
-#[inline]
-fn write_sparse_group_deltas(
-    dense_deltas: &[u32],
-    exception_count: usize,
-    bit_width: u8,
-    out: &mut impl WireSink,
-) {
-    let mut exception_indices = [0u8; PACKED_GROUP_SIZE];
-    let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
-    let mut exc_pos = 0usize;
-    for (lane, &delta) in dense_deltas.iter().enumerate() {
-        if delta != 0 {
-            exception_indices[exc_pos] = narrow(lane);
-            exception_deltas[exc_pos] = delta;
-            exc_pos += 1;
-        }
-    }
-    assert_eq!(
-        exc_pos, exception_count,
-        "every non-zero delta is an exception"
-    );
-    out.push_byte(narrow(exception_count));
-    out.push_byte(bit_width);
-    out.extend_bytes(&exception_indices[..exception_count]);
-    write_packed_deltas(&exception_deltas[..exception_count], bit_width, out);
-}
-
-/// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values` in two passes
-/// (pass 1: `min`, `max`, `sum`; pass 2: `deltas`, `exception_count`, `or_acc`), returning the
-/// group's exact `u64` element sum and automatically selecting Sparse FOR whenever it is strictly
-/// smaller than Dense FOR.
-pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink) -> u64 {
+/// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values` in two
+/// passes (pass 1: `min`, `max`, `sum`; pass 2: `deltas`, `exception_count`, `or_acc`), returning
+/// the group's exact `u64` element sum and selecting Sparse FOR iff strictly smaller than Dense.
+pub(crate) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink) -> u64 {
     let count = values.len();
     assert!(
         (1..=PACKED_GROUP_SIZE).contains(&count),
         "a packed group holds 1..=PACKED_GROUP_SIZE values"
     );
-    let mut value_min = values[0];
-    let mut value_max = values[0];
-    let mut group_sum = u64::from(values[0]);
+    let (mut value_min, mut value_max, mut group_sum) =
+        (values[0], values[0], u64::from(values[0]));
     for &value in &values[1..] {
         value_min = value_min.min(value);
         value_max = value_max.max(value);
@@ -762,154 +470,53 @@ pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink
         exception_count += usize::from(delta != 0);
         or_acc |= delta;
     }
-    let width_mask = if bit_width == 32 {
-        u32::MAX
-    } else {
-        (1u32 << u32::from(bit_width)) - 1
-    };
     assert!(
-        or_acc <= width_mask,
+        or_acc <= u32::MAX >> (u32::BITS - u32::from(bit_width)),
         "packed deltas must fit within derived bit_width"
     );
 
     let value_min_code = value_min_code_of(value_min);
-    let use_sparse = sparse_is_canonical(count, exception_count, u32::from(bit_width));
-    let header = (value_min_code << 6)
-        | if use_sparse {
-            SPARSE_GROUP_BIT_WIDTH_TAG
-        } else {
-            bit_width
-        };
     let start = out.written_bytes();
-    out.push_byte(header);
-    write_value_min(value_min, value_min_code, out);
-    if use_sparse {
-        write_sparse_group_deltas(&dense_deltas[..count], exception_count, bit_width, out);
+    let expected_payload = if sparse_is_canonical(count, exception_count, u32::from(bit_width)) {
+        out.push_byte((value_min_code << 6) | SPARSE_GROUP_BIT_WIDTH_TAG);
+        write_value_min(value_min, value_min_code, out);
+        let mut exception_indices = [0u8; PACKED_GROUP_SIZE];
+        let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
+        let mut exc_pos = 0usize;
+        for (lane, &delta) in dense_deltas[..count].iter().enumerate() {
+            if delta != 0 {
+                exception_indices[exc_pos] = narrow(lane);
+                exception_deltas[exc_pos] = delta;
+                exc_pos += 1;
+            }
+        }
+        assert_eq!(
+            exc_pos, exception_count,
+            "every non-zero delta is an exception"
+        );
+        out.push_byte(narrow(exception_count));
+        out.push_byte(bit_width);
+        out.extend_bytes(&exception_indices[..exception_count]);
+        pack_lsb_u32(&exception_deltas[..exception_count], bit_width, out);
+        sparse_group_payload_bytes(exception_count, usize::from(bit_width))
     } else {
-        write_packed_deltas(&dense_deltas[..count], bit_width, out);
-    }
+        out.push_byte((value_min_code << 6) | bit_width);
+        write_value_min(value_min, value_min_code, out);
+        pack_lsb_u32(&dense_deltas[..count], bit_width, out);
+        (count * usize::from(bit_width)).div_ceil(8)
+    };
     debug_assert_eq!(
         out.written_bytes() - start,
-        GroupStats {
-            value_min,
-            value_max,
-            exception_count: narrow(exception_count),
-        }
-        .wire_len(count) as u64,
-        "the written group matches the size the counting sink reports"
+        (1 + value_min_code_bytes(value_min_code) + expected_payload) as u64,
+        "the written group matches the expected wire size"
     );
     group_sum
 }
 
-/// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values`,
-/// automatically selecting Sparse FOR whenever it is strictly smaller than Dense FOR.
-pub(crate) fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
-    let _ = write_packed_group_and_sum(values, out);
-}
-
-/// Write a slice of `u32` values using the canonical 64-element FOR mini-block format.
-pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
-    write_packed(values, out);
-}
-
-/// Write prefix-sum offsets as 64-element FOR mini-block element lengths
-/// (`offsets[i+1] - offsets[i]`).
-pub(crate) fn write_packed_u32_lens(prefix_offsets: &[u32], out: &mut impl WireSink) {
-    write_packed(&PackedLens::new(prefix_offsets), out);
-}
-
-enum PackedRun<'a> {
-    Const(u32, usize),
-    Group(&'a [u32], GroupStats),
-}
-
-/// Visit all groups of a `count`-element packed array, coalescing runs of constant groups into
-/// `PackedRun::Const` and passing non-constant groups as `PackedRun::Group`.
-#[inline(always)]
-fn visit_packed_runs(
-    values: &(impl PackedValues + ?Sized),
-    count: usize,
-    mut on_run: impl FnMut(PackedRun<'_>),
-) {
-    let mut scratch = [0u32; PACKED_GROUP_SIZE];
-    let mut pending_const: Option<(u32, usize)> = None;
-    for range in group_ranges(count) {
-        let group = values.group(range, &mut scratch);
-        let stats = GroupStats::of(group);
-        if stats.value_min == stats.value_max {
-            if let Some((prev_val, run)) = pending_const {
-                if prev_val == stats.value_min {
-                    pending_const = Some((prev_val, run + 1));
-                    continue;
-                }
-                on_run(PackedRun::Const(prev_val, run));
-            }
-            pending_const = Some((stats.value_min, 1));
-        } else {
-            if let Some((prev_val, run)) = pending_const.take() {
-                on_run(PackedRun::Const(prev_val, run));
-            }
-            on_run(PackedRun::Group(group, stats));
-        }
-    }
-    if let Some((prev_val, run)) = pending_const {
-        on_run(PackedRun::Const(prev_val, run));
-    }
-}
-
-/// Exact payload byte length (excluding `payload_len` header) for a `count`-element packed array.
-fn count_packed_payload_len(values: &(impl PackedValues + ?Sized), count: usize) -> usize {
-    let mut payload_len = 0usize;
-    visit_packed_runs(values, count, |run| match run {
-        PackedRun::Const(val, n) => payload_len += const_run_wire_len(val, n),
-        PackedRun::Group(group, stats) => payload_len += stats.wire_len(group.len()),
-    });
-    payload_len
-}
-
-/// Write `values` as one canonical packed array: nothing for zero values, one bare group for up to
-/// [`PACKED_GROUP_SIZE`] values, else the `payload_len` header and the groups.
-///
-/// Counting sinks run only the sizing pass; patchable sinks (`Vec<u8>`) write all groups in a
-/// single pass and patch `payload_len` afterwards.
-fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) {
-    let count = values.count();
-    if count == 0 {
-        return;
-    }
-    let header_len = if count > PACKED_GROUP_SIZE {
-        PACKED_PAYLOAD_LEN_BYTES
-    } else {
-        0
-    };
-    if out.is_counting() {
-        out.skip_bytes(header_len + count_packed_payload_len(values, count));
-        return;
-    }
-    if header_len == 0 {
-        let mut scratch = [0u32; PACKED_GROUP_SIZE];
-        write_packed_group(values.group(0..count, &mut scratch), out);
-        return;
-    }
-    let len_pos = out.reserve_u32_le();
-    let payload_start = out.written_bytes();
-    visit_packed_runs(values, count, |run| match run {
-        PackedRun::Const(val, n) => write_const_run(val, n, out),
-        PackedRun::Group(group, _) => write_packed_group(group, out),
-    });
-    let payload_len = out.written_bytes() - payload_start;
-    let payload_len_u32 =
-        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB");
-    out.patch_u32_le(len_pos, payload_len_u32);
-}
-
-/// Parsed single FOR mini-block group header (or constant-group run) and borrowed delta slice.
+/// Parsed single FOR mini-block group header and borrowed delta slice.
 pub(super) struct ParsedGroup<'a> {
     pub(super) value_min: u32,
     pub(super) bit_width: u8,
-    /// Number of consecutive groups covered (`1` for dense/sparse/single-constant, `>= 2` for a
-    /// `CONSTANT_RUN_BIT_WIDTH_TAG` run).
-    pub(super) run_groups: usize,
     /// `None` for dense FOR (`packed` has `group_len` deltas); `Some(indices)` for sparse FOR
     /// (`indices.len() == k` strictly ascending lane indices, `packed` has `k` non-zero deltas).
     pub(super) sparse_indices: Option<&'a [u8]>,
@@ -925,111 +532,120 @@ fn read_canonical_value_min(
     reader: &mut WireReader<'_>,
     value_min_code: u8,
 ) -> Result<u32, FrseError> {
-    match value_min_code {
-        0 => Ok(0u32),
-        1 => {
-            let value = u32::from(reader.read_u8()?);
-            if value == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical packed integer base width",
-                });
-            }
-            Ok(value)
-        }
-        2 => {
-            let value = u32::from(reader.read_u16_le()?);
-            if value < 256 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical packed integer base width",
-                });
-            }
-            Ok(value)
-        }
-        _ => {
-            let value = reader.read_u32_le()?;
-            if value < 65_536 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical packed integer base width",
-                });
-            }
-            Ok(value)
-        }
-    }
+    let (value, min_valid) = match value_min_code {
+        0 => return Ok(0),
+        1 => (u32::from(reader.read_u8()?), 1u32),
+        2 => (u32::from(reader.read_u16_le()?), 256u32),
+        _ => (reader.read_u32_le()?, 65_536u32),
+    };
+    FrseError::ensure_corrupt(
+        value >= min_valid,
+        "non-canonical packed integer base width",
+    )?;
+    Ok(value)
 }
 
-/// Parse a single FOR mini-block group header (dense, sparse, or constant run) from `reader` and
-/// validate structural bounds, canonical `value_min_code`, `bit_width <= 32`, and canonical
-/// sparse-vs-dense / constant-run choice.
+/// Parse a single FOR mini-block group header (dense or sparse) from `reader` and validate
+/// structural bounds, canonical `value_min_code`, `bit_width <= 32`, and canonical sparse choice.
 #[inline]
 pub(super) fn parse_group<'a>(
     reader: &mut WireReader<'a>,
     group_len: usize,
-    remaining_groups: usize,
 ) -> Result<ParsedGroup<'a>, FrseError> {
     let header = reader.read_u8()?;
     let bit_width_field = header & 0x3F;
     let value_min_code = header >> 6;
-    if bit_width_field == CONSTANT_RUN_BIT_WIDTH_TAG {
-        let value_min = read_canonical_value_min(reader, value_min_code)?;
-        let run_minus_2 = reader.read_varint_u32()? as usize;
-        let Some(run_groups) = run_minus_2.checked_add(2) else {
-            return Err(FrseError::CorruptBlock {
-                detail: "packed integer constant run length overflow",
-            });
-        };
-        if !constant_run_is_canonical(value_min_code, run_groups) || run_groups > remaining_groups {
-            return Err(FrseError::CorruptBlock {
-                detail: "invalid or non-canonical packed integer constant run",
-            });
-        }
-        return Ok(ParsedGroup {
-            value_min,
-            bit_width: 0,
-            run_groups,
-            sparse_indices: None,
-            packed: &[],
-        });
-    }
     if bit_width_field == SPARSE_GROUP_BIT_WIDTH_TAG {
         let value_min = read_canonical_value_min(reader, value_min_code)?;
         let exception_count = usize::from(reader.read_u8()?);
         let bit_width = reader.read_u8()?;
-        if bit_width > PACKED_U32_BIT_WIDTH_MAX {
-            return Err(FrseError::CorruptBlock {
-                detail: "invalid sparse packed integer group header",
-            });
-        }
-        if !sparse_is_canonical(group_len, exception_count, u32::from(bit_width)) {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical sparse packed integer group",
-            });
-        }
+        FrseError::ensure_corrupt(
+            bit_width <= PACKED_U32_BIT_WIDTH_MAX
+                && sparse_is_canonical(group_len, exception_count, u32::from(bit_width)),
+            "invalid or non-canonical sparse packed integer group",
+        )?;
         let sparse_indices = reader.read_bytes(exception_count)?;
         let packed_bytes = (exception_count * usize::from(bit_width)).div_ceil(8);
         let packed = reader.read_bytes(packed_bytes)?;
         return Ok(ParsedGroup {
             value_min,
             bit_width,
-            run_groups: 1,
             sparse_indices: Some(sparse_indices),
             packed,
         });
     }
-    if bit_width_field > PACKED_U32_BIT_WIDTH_MAX {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer bit_width out of range",
-        });
-    }
+    FrseError::ensure_corrupt(
+        bit_width_field <= PACKED_U32_BIT_WIDTH_MAX,
+        "packed integer bit_width out of range",
+    )?;
     let value_min = read_canonical_value_min(reader, value_min_code)?;
     let packed_bytes = (group_len * usize::from(bit_width_field)).div_ceil(8);
     let packed = reader.read_bytes(packed_bytes)?;
     Ok(ParsedGroup {
         value_min,
         bit_width: bit_width_field,
-        run_groups: 1,
         sparse_indices: None,
         packed,
     })
+}
+
+/// Unpack `count` (`0..=64`) LSB-first `bit_width`-bit unsigned integers from `packed`
+/// (which must hold at least `ceil(count * bit_width / 8)` bytes) into `out[..count]`.
+#[inline(never)]
+pub(crate) fn unpack_lsb_u32(
+    packed: &[u8],
+    count: usize,
+    bit_width: u8,
+    out: &mut [u32; PACKED_GROUP_SIZE],
+) {
+    assert!(
+        count <= PACKED_GROUP_SIZE,
+        "packed group count fits in PACKED_GROUP_SIZE"
+    );
+    if count == 0 {
+        return;
+    }
+    match bit_width {
+        0 => out[..count].fill(0),
+        1 => unpack_deltas_octet::<1>(packed, count, out),
+        2 => unpack_deltas_octet::<2>(packed, count, out),
+        3 => unpack_deltas_octet::<3>(packed, count, out),
+        4 => {
+            let (pairs, rem) = out[..count].as_chunks_mut::<2>();
+            for (pair, &byte) in pairs.iter_mut().zip(packed.iter()) {
+                pair[0] = u32::from(byte & 0x0F);
+                pair[1] = u32::from(byte >> 4);
+            }
+            if let Some(last) = rem.first_mut() {
+                *last = u32::from(packed[pairs.len()] & 0x0F);
+            }
+        }
+        5 => unpack_deltas_octet::<5>(packed, count, out),
+        6 => unpack_deltas_octet::<6>(packed, count, out),
+        7 => unpack_deltas_octet::<7>(packed, count, out),
+        8 => {
+            for (target, &byte) in out[..count].iter_mut().zip(packed.iter()) {
+                *target = u32::from(byte);
+            }
+        }
+        16 => {
+            for (target, chunk) in out[..count]
+                .iter_mut()
+                .zip(packed.as_chunks::<2>().0.iter())
+            {
+                *target = u32::from(u16::from_le_bytes(*chunk));
+            }
+        }
+        32 => {
+            for (target, chunk) in out[..count]
+                .iter_mut()
+                .zip(packed.as_chunks::<4>().0.iter())
+            {
+                *target = u32::from_le_bytes(*chunk);
+            }
+        }
+        _ => unpack_deltas_bit_packed(packed, count, bit_width, out),
+    }
 }
 
 /// Unpack `count` (`1..=64`) LSB-first `bit_width`-bit deltas (`bit_width > 0`) into
@@ -1055,43 +671,12 @@ fn unpack_deltas_checked<const VALIDATE: bool>(
     if VALIDATE {
         let tail_bits: u32 = narrow(total_bits & BYTE_BIT_MASK);
         // `tail_bits != 0` means `total_bits > 0`, so the short-circuit guards the last-byte index.
-        if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "packed integer group has non-zero padding bits",
-            });
-        }
+        FrseError::ensure_corrupt(
+            tail_bits == 0 || packed[packed.len() - 1] >> tail_bits == 0,
+            "packed integer group has non-zero padding bits",
+        )?;
     }
-    match bit_width {
-        1 => unpack_deltas_subbyte::<1, 8>(packed, &mut deltas[..count]),
-        2 => unpack_deltas_subbyte::<2, 4>(packed, &mut deltas[..count]),
-        3 => unpack_deltas_octet::<3>(packed, count, deltas),
-        4 => unpack_deltas_subbyte::<4, 2>(packed, &mut deltas[..count]),
-        5 => unpack_deltas_octet::<5>(packed, count, deltas),
-        6 => unpack_deltas_octet::<6>(packed, count, deltas),
-        7 => unpack_deltas_octet::<7>(packed, count, deltas),
-        8 => {
-            for (target, &byte) in deltas[..count].iter_mut().zip(packed.iter()) {
-                *target = u32::from(byte);
-            }
-        }
-        16 => {
-            for (target, chunk) in deltas[..count]
-                .iter_mut()
-                .zip(packed.as_chunks::<2>().0.iter())
-            {
-                *target = u32::from(u16::from_le_bytes(*chunk));
-            }
-        }
-        32 => {
-            for (target, chunk) in deltas[..count]
-                .iter_mut()
-                .zip(packed.as_chunks::<4>().0.iter())
-            {
-                *target = u32::from_le_bytes(*chunk);
-            }
-        }
-        _ => unpack_deltas_bit_packed(packed, count, bit_width, deltas),
-    }
+    unpack_lsb_u32(packed, count, bit_width, deltas);
     if !VALIDATE {
         return Ok((0, 0));
     }
@@ -1104,28 +689,7 @@ fn unpack_deltas_checked<const VALIDATE: bool>(
     Ok((non_zero_count, delta_max))
 }
 
-#[inline]
-fn unpack_deltas_subbyte<const W: usize, const PER_BYTE: usize>(packed: &[u8], out: &mut [u32]) {
-    const {
-        assert!(W * PER_BYTE == 8, "subbyte widths divide 8 evenly");
-    }
-    let mask = (1u8 << W) - 1;
-    let (chunks, tail) = out.as_chunks_mut::<PER_BYTE>();
-    for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
-        for (i, slot) in chunk.iter_mut().enumerate() {
-            *slot = u32::from((byte >> (i * W)) & mask);
-        }
-    }
-    if !tail.is_empty() {
-        let mut byte = packed[chunks.len()];
-        for slot in tail {
-            *slot = u32::from(byte & mask);
-            byte >>= W;
-        }
-    }
-}
-
-/// Unpack `count` (`<= 64`) `W`-bit deltas (`W` in `{3, 5, 6, 7}`) eight lanes per 64-bit load
+/// Unpack `count` (`<= 64`) `W`-bit deltas (`W` in `1..=7`) eight lanes per 64-bit load
 /// into a fixed `[u32; 64]` stack array with zero dynamic slice bounds checks.
 #[inline]
 fn unpack_deltas_octet<const W: usize>(
@@ -1138,31 +702,60 @@ fn unpack_deltas_octet<const W: usize>(
         assert!(7 * W + 8 <= PACKED_GROUP_SIZE);
     }
     let mask = (1u64 << W) - 1;
-    let mut padded = [0u8; PACKED_GROUP_SIZE];
-    padded[..packed.len()].copy_from_slice(packed);
     let octets = count.div_ceil(8);
+    let mut padded = [0u8; PACKED_GROUP_SIZE];
+    let src: &[u8] = if packed.len() >= (octets - 1) * W + 8 {
+        packed
+    } else {
+        let need = (count * W).div_ceil(8);
+        padded[..need].copy_from_slice(&packed[..need]);
+        &padded
+    };
     let (chunks, _) = out.as_chunks_mut::<8>();
     for (octet_idx, chunk) in chunks[..octets].iter_mut().enumerate() {
         let byte_offset = octet_idx * W;
         let word = u64::from_le_bytes(
-            *padded[byte_offset..]
+            *src[byte_offset..]
                 .first_chunk::<8>()
-                .expect("octet_idx < 8 and W <= 7 keeps every octet + 8 bytes within 64B"),
+                .expect("octet_idx < 8 and W <= 7 keeps every octet + 8 bytes within src"),
         );
-        chunk[0] = low_u32(word & mask);
-        chunk[1] = low_u32((word >> W) & mask);
-        chunk[2] = low_u32((word >> (W * 2)) & mask);
-        chunk[3] = low_u32((word >> (W * 3)) & mask);
-        chunk[4] = low_u32((word >> (W * 4)) & mask);
-        chunk[5] = low_u32((word >> (W * 5)) & mask);
-        chunk[6] = low_u32((word >> (W * 6)) & mask);
-        chunk[7] = low_u32((word >> (W * 7)) & mask);
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            *slot = low_u32((word >> (W * i)) & mask);
+        }
     }
 }
 
-/// Unpack `count` (`<= 64`) LSB-first `bit_width`-bit deltas (`bit_width` in `9..=31`), hoisting
-/// the `byte_index + 8 <= packed.len()` guard once per group into a branch-free bulk loop plus a
-/// tiny preloaded `tail_word` loop for the final `1..=6` lanes.
+#[inline(always)]
+fn unpack_padded_lanes<const LANES: usize>(
+    packed: &[u8],
+    bit_width: usize,
+    mask: u32,
+    out: &mut [u32],
+) {
+    let drain = |slice: &mut [u32], bit_pos: usize| {
+        let mut w = u64::from_le_bytes(
+            *packed[bit_pos >> 3..]
+                .first_chunk::<8>()
+                .expect("padded packed slice carries >= 8 bytes past every lane"),
+        ) >> (bit_pos & BYTE_BIT_MASK);
+        for slot in slice {
+            *slot = low_u32(w) & mask;
+            w >>= bit_width;
+        }
+    };
+    let (chunks, tail) = out.as_chunks_mut::<LANES>();
+    let mut bit_pos = 0usize;
+    for chunk in chunks {
+        drain(chunk, bit_pos);
+        bit_pos += bit_width * LANES;
+    }
+    if !tail.is_empty() {
+        drain(tail, bit_pos);
+    }
+}
+
+/// Unpack `count` (`<= 64`) LSB-first `bit_width`-bit deltas (`bit_width` in `9..=31`),
+/// borrowing `packed` directly when `+8 B` tail pad is available or copying into a stack pad.
 #[inline]
 fn unpack_deltas_bit_packed(
     packed: &[u8],
@@ -1170,117 +763,75 @@ fn unpack_deltas_bit_packed(
     bit_width: u8,
     deltas: &mut [u32; PACKED_GROUP_SIZE],
 ) {
-    let bit_width_usize = usize::from(bit_width);
-    let mask = (1u64 << u32::from(bit_width)) - 1;
-    // Exact bulk lane limit: lane `i` has `(i * W) >> 3 + 8 <= packed.len()` iff
-    // `i * W < (packed.len() - 7) * 8`, i.e., `i < ceil((packed.len() - 7) * 8 / W)`.
-    let bulk_count = if packed.len() >= 8 {
-        ((packed.len() - 7) * 8)
-            .div_ceil(bit_width_usize)
-            .min(count)
+    let bw = usize::from(bit_width);
+    let need = (count * bw).div_ceil(8);
+    let mut padded = [0u8; PACKED_GROUP_SIZE * 4 + 8];
+    let src: &[u8] = if packed.len() >= need + 8 {
+        packed
     } else {
-        0
+        padded[..need].copy_from_slice(&packed[..need]);
+        &padded
     };
-    let mut bit_pos = 0usize;
-    for target in &mut deltas[..bulk_count] {
-        let byte_index = bit_pos >> 3;
-        let word = u64::from_le_bytes(
-            *packed[byte_index..]
-                .first_chunk::<8>()
-                .expect("bulk_count guarantees byte_index + 8 <= packed.len()"),
-        );
-        *target = low_u32((word >> (bit_pos & BYTE_BIT_MASK)) & mask);
-        bit_pos += bit_width_usize;
-    }
-    if bulk_count < count {
-        let tail_start = packed.len().saturating_sub(8);
-        let mut tail_bytes = [0u8; 8];
-        let tail_slice = &packed[tail_start..];
-        tail_bytes[..tail_slice.len()].copy_from_slice(tail_slice);
-        let tail_word = u64::from_le_bytes(tail_bytes);
-        let tail_bit_base = tail_start << 3;
-        for target in &mut deltas[bulk_count..count] {
-            let rel_shift = bit_pos - tail_bit_base;
-            *target = low_u32((tail_word >> rel_shift) & mask);
-            bit_pos += bit_width_usize;
-        }
+    let mask = low_u32((1u64 << u32::from(bit_width)) - 1);
+    let target = &mut deltas[..count];
+    match bit_width {
+        9..=12 => unpack_padded_lanes::<4>(src, bw, mask, target),
+        13..=18 => unpack_padded_lanes::<3>(src, bw, mask, target),
+        19..=28 => unpack_padded_lanes::<2>(src, bw, mask, target),
+        _ => unpack_padded_lanes::<1>(src, bw, mask, target),
     }
 }
 
-/// Check a packed group's widest delta `delta_max`: it must use the top bit of `bit_width`
-/// (minimal width; `width_detail` names the group kind in the error), and `value_min + delta_max`
-/// must not overflow `u32`.
-fn check_group_delta_max(
+#[inline]
+fn validate_group_delta_bounds(
     value_min: u32,
     bit_width: u8,
     delta_max: u32,
-    width_detail: &'static str,
 ) -> Result<(), FrseError> {
-    if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: width_detail,
-        });
-    }
-    if value_min.checked_add(delta_max).is_none() {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer value overflow",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        (delta_max >> (u32::from(bit_width) - 1)) != 0,
+        "non-canonical packed integer group: width not minimal",
+    )?;
+    FrseError::ensure_corrupt(
+        value_min.checked_add(delta_max).is_some(),
+        "packed integer value overflow",
+    )
 }
 
+#[cold]
 fn unpack_sparse_group_checked<const VALIDATE: bool>(
     group: ParsedGroup<'_>,
     indices: &[u8],
     group_len: usize,
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> Result<(), FrseError> {
-    let ParsedGroup {
-        value_min,
-        bit_width,
-        packed,
-        ..
-    } = group;
     let exception_count = indices.len();
     let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
     let (non_zero_count, delta_max) = unpack_deltas_checked::<VALIDATE>(
-        packed,
+        group.packed,
         exception_count,
-        bit_width,
+        group.bit_width,
         &mut exception_deltas,
     )?;
     if VALIDATE {
-        // Canonical exceptions differ from the base value, and their widest delta uses the top bit.
-        if non_zero_count != exception_count {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical sparse packed integer group: zero exception delta",
-            });
-        }
-        check_group_delta_max(
-            value_min,
-            bit_width,
-            delta_max,
-            "non-canonical sparse packed integer group: width not minimal",
+        FrseError::ensure_corrupt(
+            non_zero_count == exception_count,
+            "non-canonical sparse packed integer group: zero exception delta",
         )?;
+        validate_group_delta_bounds(group.value_min, group.bit_width, delta_max)?;
     }
-    out[..group_len].fill(value_min);
-    let mut previous_index: Option<usize> = None;
-    for (position, &raw_index) in indices.iter().enumerate() {
+    out[..group_len].fill(group.value_min);
+    let mut prev_lane: Option<usize> = None;
+    for (pos, &raw_index) in indices.iter().enumerate() {
         let lane = usize::from(raw_index);
         if VALIDATE {
-            if lane >= group_len {
-                return Err(FrseError::CorruptBlock {
-                    detail: "sparse packed integer index out of bounds",
-                });
-            }
-            if previous_index.is_some_and(|previous| lane <= previous) {
-                return Err(FrseError::CorruptBlock {
-                    detail: "sparse packed integer indices not strictly ascending",
-                });
-            }
-            previous_index = Some(lane);
+            FrseError::ensure_corrupt(
+                lane < group_len && prev_lane.is_none_or(|prev| lane > prev),
+                "sparse packed integer index out of bounds or not strictly ascending",
+            )?;
+            prev_lane = Some(lane);
         }
-        out[lane] = value_min + exception_deltas[position];
+        out[lane] = group.value_min + exception_deltas[pos];
     }
     Ok(())
 }
@@ -1311,24 +862,18 @@ pub(super) fn unpack_group_checked<const VALIDATE: bool>(
     let (non_zero_count, delta_max) =
         unpack_deltas_checked::<VALIDATE>(packed, group_len, bit_width, out)?;
     if VALIDATE {
-        // A canonical group's base is its minimum (some delta is zero), and its widest delta uses
-        // the top bit.
-        if non_zero_count == group_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical packed integer group: base is not the minimum",
-            });
-        }
-        check_group_delta_max(
-            value_min,
-            bit_width,
-            delta_max,
-            "non-canonical packed integer group: width not minimal",
+        // A canonical group's base is its minimum (some delta is zero), its widest delta uses
+        // the top bit without overflowing `u32`, and dense is only allowed when Sparse is not
+        // strictly smaller.
+        FrseError::ensure_corrupt(
+            non_zero_count != group_len,
+            "non-canonical packed integer group: base is not the minimum",
         )?;
-        if sparse_is_canonical(group_len, non_zero_count, u32::from(bit_width)) {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical dense packed integer group should use sparse encoding",
-            });
-        }
+        validate_group_delta_bounds(value_min, bit_width, delta_max)?;
+        FrseError::ensure_corrupt(
+            !sparse_is_canonical(group_len, non_zero_count, u32::from(bit_width)),
+            "non-canonical dense packed integer group should use sparse encoding",
+        )?;
     }
     if value_min != 0 {
         for slot in &mut out[..group_len] {
@@ -1338,12 +883,11 @@ pub(super) fn unpack_group_checked<const VALIDATE: bool>(
     Ok(())
 }
 
-/// Read a single `bit_width`-bit (`1..=32`) LSB-first delta at `index` from `packed` in `O(1)`.
+/// Read a single `bit_width`-bit (`1..=32`) LSB-first unsigned value at `index` from `packed`.
 #[inline]
-fn read_packed_delta(packed: &[u8], bit_width: u8, index: usize) -> u32 {
+pub(crate) fn read_lsb_u32(packed: &[u8], bit_width: u8, index: usize) -> u32 {
     let bit_pos = index * usize::from(bit_width);
     let byte_off = bit_pos >> 3;
-    let shift = bit_pos & BYTE_BIT_MASK;
     let word = if let Some(chunk) = packed.get(byte_off..).and_then(|s| s.first_chunk::<8>()) {
         u64::from_le_bytes(*chunk)
     } else {
@@ -1352,12 +896,7 @@ fn read_packed_delta(packed: &[u8], bit_width: u8, index: usize) -> u32 {
         buf[..tail.len()].copy_from_slice(tail);
         u64::from_le_bytes(buf)
     };
-    let mask = if bit_width == 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << u32::from(bit_width)) - 1
-    };
-    low_u32((word >> shift) & mask)
+    low_u32((word >> (bit_pos & BYTE_BIT_MASK)) & ((1u64 << u32::from(bit_width)) - 1))
 }
 
 /// Read a single lane (`0..group_len`) from a parsed FOR mini-block group in `O(1)` without
@@ -1368,219 +907,31 @@ pub(super) fn read_group_lane(group: ParsedGroup<'_>, lane: usize) -> u32 {
         return group.value_min;
     }
     if let Some(indices) = group.sparse_indices {
-        let lane_u8 = narrow::<u8, _>(lane);
+        let lane_u8: u8 = narrow(lane);
         return match indices.binary_search(&lane_u8) {
-            Ok(pos) => group.value_min + read_packed_delta(group.packed, group.bit_width, pos),
+            Ok(pos) => group.value_min + read_lsb_u32(group.packed, group.bit_width, pos),
             Err(_) => group.value_min,
         };
     }
-    group.value_min + read_packed_delta(group.packed, group.bit_width, lane)
-}
-
-/// Read the raw payload slice covering all groups of a `PackedU32` array in `O(1)`,
-/// validating non-empty payload and buffer bounds **before** any allocation.
-fn borrow_packed_groups_raw<'a>(
-    reader: &mut WireReader<'a>,
-    count: usize,
-) -> Result<&'a [u8], FrseError> {
-    if count == 0 {
-        return Ok(&[]);
-    }
-    if count <= PACKED_GROUP_SIZE {
-        let start = reader.position();
-        // Validate and skip the group (`?` propagates bad input); the caller borrows its bytes.
-        let _ = parse_group(reader, count, 1)?;
-        return Ok(reader.slice_from(start));
-    }
-    let payload_len = reader.read_u32_le()? as usize;
-    if payload_len == 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer payload too short for group count",
-        });
-    }
-    reader.read_bytes(payload_len)
-}
-
-/// Walk all `count` packed elements in `raw`, unpacking each `1..=64`-element group into a stack
-/// buffer and passing it to `on_group` (short-circuiting on `Err`).
-#[inline]
-fn try_for_each_packed_group(
-    raw: &[u8],
-    count: usize,
-    mut on_group: impl FnMut(&[u32]) -> Result<(), FrseError>,
-) -> Result<(), FrseError> {
-    let mut inner = WireReader::new(raw);
-    let mut remaining = count;
-    let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-    while remaining > 0 {
-        let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-        let group_len = remaining.min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut inner, group_len, remaining_groups)?;
-        let run_groups = group.run_groups;
-        if run_groups > 1 {
-            group_buffer.fill(group.value_min);
-            for _ in 0..run_groups {
-                let len = remaining.min(PACKED_GROUP_SIZE);
-                on_group(&group_buffer[..len])?;
-                remaining -= len;
-            }
-        } else {
-            unpack_group_checked::<true>(group, group_len, &mut group_buffer)?;
-            on_group(&group_buffer[..group_len])?;
-            remaining -= group_len;
-        }
-    }
-    inner.finish()
-}
-
-/// Stream-read `count` `PackedU32` elements from `reader` group-by-group (`1..=64` values per
-/// callback), returning the raw payload length before unpacking and short-circuiting on any
-/// caller error so invalid constant runs fail in `O(1)` memory.
-pub(crate) fn try_for_each_packed_u32_group(
-    reader: &mut WireReader<'_>,
-    count: usize,
-    on_group: impl FnMut(&[u32]) -> Result<(), FrseError>,
-) -> Result<(), FrseError> {
-    let raw = borrow_packed_groups_raw(reader, count)?;
-    try_for_each_packed_group(raw, count, on_group)
-}
-
-/// Read `count` `PackedU32` element lengths and accumulate them directly into `count + 1`
-/// prefix-sum offsets, enforcing canonical encoding and `u32` overflow bounds in one pass.
-pub(crate) fn read_packed_u32_lens(
-    reader: &mut WireReader<'_>,
-    count: usize,
-) -> Result<Vec<u32>, FrseError> {
-    let raw = borrow_packed_groups_raw(reader, count)?;
-    let offset_count = count.checked_add(1).ok_or(FrseError::CorruptBlock {
-        detail: "prefix-sum offset count overflow",
-    })?;
-    let initial_cap = offset_count.min(
-        raw.len()
-            .saturating_mul(PACKED_GROUP_SIZE)
-            .saturating_add(1),
-    );
-    let mut prefix_offsets = Vec::with_capacity(initial_cap);
-    prefix_offsets.push(0u32);
-    let mut running_offset = 0u32;
-    let mut inner = WireReader::new(raw);
-    let mut remaining = count;
-    let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-    while remaining > 0 {
-        let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-        let group_len = remaining.min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut inner, group_len, remaining_groups)?;
-        if group.bit_width == 0 {
-            let step = group.value_min;
-            let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
-            let end_offset = u64::from(running_offset) + u64::from(step) * (run_elems as u64);
-            if u32::try_from(end_offset).is_err() {
-                return Err(FrseError::CorruptBlock {
-                    detail: "prefix-sum offset overflow",
-                });
-            }
-            if step == 0 {
-                prefix_offsets.resize(prefix_offsets.len() + run_elems, running_offset);
-            } else {
-                for _ in 0..run_elems {
-                    running_offset += step;
-                    prefix_offsets.push(running_offset);
-                }
-            }
-            remaining -= run_elems;
-        } else {
-            unpack_group_checked::<true>(group, group_len, &mut group_buffer)?;
-            let group_sum: u64 = group_buffer[..group_len]
-                .iter()
-                .map(|&len| u64::from(len))
-                .sum();
-            let end_offset = u64::from(running_offset) + group_sum;
-            if u32::try_from(end_offset).is_err() {
-                return Err(FrseError::CorruptBlock {
-                    detail: "prefix-sum offset overflow",
-                });
-            }
-            for slot in &mut group_buffer[..group_len] {
-                running_offset += *slot;
-                *slot = running_offset;
-            }
-            prefix_offsets.extend_from_slice(&group_buffer[..group_len]);
-            remaining -= group_len;
-        }
-    }
-    inner.finish()?;
-    Ok(prefix_offsets)
+    group.value_min + read_lsb_u32(group.packed, group.bit_width, lane)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn collect_packed_u32(
-        reader: &mut WireReader<'_>,
-        count: usize,
-    ) -> Result<Vec<u32>, FrseError> {
-        let mut out = Vec::new();
-        try_for_each_packed_u32_group(reader, count, |group| {
-            out.extend_from_slice(group);
-            Ok(())
-        })?;
-        Ok(out)
+    fn decode_group(bytes: &[u8], count: usize) -> Result<Vec<u32>, FrseError> {
+        let mut reader = WireReader::new(bytes);
+        let group = parse_group(&mut reader, count)?;
+        reader.finish()?;
+        let mut out = [0u32; PACKED_GROUP_SIZE];
+        unpack_group_checked::<true>(group, count, &mut out)?;
+        Ok(out[..count].to_vec())
     }
 
     #[test]
-    fn packed_u32_roundtrip_all_bit_widths_and_group_counts() {
-        let cases: Vec<Vec<u32>> = vec![
-            vec![],
-            vec![0],
-            vec![42],
-            vec![4096],
-            vec![100_000],
-            vec![0, 1, 255],
-            vec![36; 10],
-            vec![36; 64],
-            vec![36; 65],
-            vec![36; 200],
-            vec![0, 256, 65_535],
-            vec![0, 65_536, 1_000_000],
-            vec![u32::MAX - 5, u32::MAX - 1, u32::MAX],
-            (0u32..300)
-                .map(|index| {
-                    if index < 64 {
-                        50
-                    } else if index < 128 {
-                        1000 + (index % 7)
-                    } else if index < 192 {
-                        70_000 + (index % 256)
-                    } else {
-                        (index * 997) % 100_000
-                    }
-                })
-                .collect(),
-        ];
-
-        for values in cases {
-            let mut buffer = Vec::new();
-            write_packed_u32_slice(&values, &mut buffer);
-            let mut counter = CountingSink::default();
-            write_packed_u32_slice(&values, &mut counter);
-            assert_eq!(buffer.len() as u64, counter.written_bytes());
-            assert_eq!(buffer.len(), packed_u32_slice_wire_len(&values));
-
-            let mut reader = WireReader::new(&buffer);
-            let Ok(decoded) = collect_packed_u32(&mut reader, values.len()) else {
-                panic!(
-                    "try_for_each_packed_u32_group should succeed for len={}",
-                    values.len()
-                );
-            };
-            assert_eq!(decoded, values);
-            assert!(reader.finish().is_ok());
-        }
-    }
-
-    #[test]
-    fn packed_u32_every_bit_width_0_to_32() {
+    fn packed_group_every_bit_width_and_partial_lengths() {
+        const LENGTHS: [usize; 12] = [2, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64];
         for bit_width in 0u32..=32 {
             let delta_max = if bit_width == 0 {
                 0
@@ -1589,350 +940,8 @@ mod tests {
             } else {
                 (1u32 << bit_width) - 1
             };
-            let value_min = if bit_width == 32 { 0 } else { 17 };
-            let values: Vec<u32> = (0..130)
-                .map(|i| match i % 4 {
-                    0 => value_min,
-                    1 => value_min + delta_max,
-                    2 => value_min + (delta_max / 2),
-                    _ => value_min + (delta_max >> 1),
-                })
-                .collect();
-            let mut buffer = Vec::new();
-            write_packed_u32_slice(&values, &mut buffer);
-            assert_eq!(buffer.len(), packed_u32_slice_wire_len(&values));
-            let mut reader = WireReader::new(&buffer);
-            let decoded = collect_packed_u32(&mut reader, values.len()).expect("roundtrip");
-            assert_eq!(decoded, values, "failed at bit_width={bit_width}");
-            assert!(reader.finish().is_ok());
-        }
-    }
-
-    #[test]
-    fn packed_u32_rejects_bad_bit_width_non_canonical_padding_and_overflow() {
-        // 1. bit_width = 33 (> 32) rejected.
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&[33]), 1),
-            Err(FrseError::CorruptBlock {
-                detail: "packed integer bit_width out of range"
-            })
-        ));
-
-        // 2. Non-canonical value_min_code = 1 with min = 0.
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&[0x40, 0]), 1),
-            Err(FrseError::CorruptBlock {
-                detail: "non-canonical packed integer base width"
-            })
-        ));
-
-        // 3. Non-canonical value_min_code = 2 with min = 5 (< 256).
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&[0x80, 5, 0]), 2),
-            Err(FrseError::CorruptBlock {
-                detail: "non-canonical packed integer base width"
-            })
-        ));
-
-        // 4. Non-canonical bit_width = 2 when delta_max = 1 (needs bit_width = 1).
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&[0x02, 0b0000_0100]), 2),
-            Err(FrseError::CorruptBlock {
-                detail: "non-canonical packed integer group: width not minimal"
-            })
-        ));
-
-        // 5. Non-canonical base: min = 0, deltas = [1, 2] (no delta is 0).
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&[0x02, 0b0000_1001]), 2),
-            Err(FrseError::CorruptBlock {
-                detail: "non-canonical packed integer group: base is not the minimum"
-            })
-        ));
-
-        // 6. Non-zero trailing padding bits for count = 2, bit_width = 1 (2 bits used, bit 2 set).
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&[0x01, 0b0000_0110]), 2),
-            Err(FrseError::CorruptBlock {
-                detail: "packed integer group has non-zero padding bits"
-            })
-        ));
-    }
-
-    #[test]
-    fn packed_u32_rejects_overflow_and_oom_bombs() {
-        // 1. Prefix-sum u32 overflow rejected.
-        let mut buffer = Vec::new();
-        write_packed_u32_slice(&[u32::MAX, 1], &mut buffer);
-        let mut reader = WireReader::new(&buffer);
-        assert!(matches!(
-            read_packed_u32_lens(&mut reader, 2),
-            Err(FrseError::CorruptBlock {
-                detail: "prefix-sum offset overflow"
-            })
-        ));
-
-        // 2. OOM bomb: count = 2_000_000_000 with payload_len = 0 rejected before allocation.
-        assert!(matches!(
-            read_packed_u32_lens(&mut WireReader::new(&[0, 0, 0, 0]), 2_000_000_000),
-            Err(FrseError::CorruptBlock {
-                detail: "packed integer payload too short for group count"
-            })
-        ));
-
-        // 3. OOM bomb: count = 2_000_000_000 with payload_len = 31_250_000 in 4B buffer ->
-        //    Truncated.
-        let big_len = 31_250_000u32.to_le_bytes();
-        assert!(matches!(
-            read_packed_u32_lens(&mut WireReader::new(&big_len), 2_000_000_000),
-            Err(FrseError::Truncated { .. })
-        ));
-
-        // 4. Value overflow: `value_min + delta_max > u32::MAX` rejected by `unpack_group_checked`.
-        // Dense group header: bit_width = 1 (bits 0..6), value_min_code = 3 (bits 6..8, 4-byte min).
-        // Payload: 4B value_min = u32::MAX, 1B packed deltas (1 bit * 2 = 2 bits -> 1B).
-        let mut overflow_group = vec![1u8 | (3u8 << 6)];
-        overflow_group.extend_from_slice(&u32::MAX.to_le_bytes());
-        overflow_group.push(0b10); // delta[0] = 0, delta[1] = 1 -> u32::MAX + 1 overflows u32
-        let parsed = parse_group(&mut WireReader::new(&overflow_group), 2, 1)
-            .expect("header and slices parse cleanly");
-        let mut out = [0u32; PACKED_GROUP_SIZE];
-        assert!(matches!(
-            unpack_group_checked::<true>(parsed, 2, &mut out),
-            Err(FrseError::CorruptBlock {
-                detail: "packed integer value overflow"
-            })
-        ));
-    }
-
-    #[test]
-    fn packed_u32_sparse_roundtrip_and_borrow() {
-        // Build multi-group array mixing sparse min==0, sparse min>0, dense, and constant groups.
-        let mut values = vec![0u32; 200];
-        // Group 0 (0..64): min=0, 3 large non-zero deltas -> sparse wins over 64 * 12b = 96B.
-        values[3] = 3000;
-        values[27] = 1500;
-        values[63] = 4095;
-        // Group 1 (64..128): min=500, 2 non-zero deltas -> sparse with value_min_code=2.
-        for v in &mut values[64..128] {
-            *v = 500;
-        }
-        values[64 + 10] = 500 + 70_000;
-        values[64 + 50] = 500 + 1024;
-        // Group 2 (128..192): constant group.
-        for v in &mut values[128..192] {
-            *v = 42;
-        }
-        // Group 3 (192..200): partial tail (8 elements), min=0, 1 big delta -> 2+1+4=7 <
-        // 8*25b/8=25.
-        values[195] = 1 << 24;
-
-        let mut buffer = Vec::new();
-        write_packed_u32_slice(&values, &mut buffer);
-        let mut counter = CountingSink::default();
-        write_packed_u32_slice(&values, &mut counter);
-        assert_eq!(buffer.len() as u64, counter.written_bytes());
-        // Group 0 header (after 4B payload_len) must carry SPARSE_GROUP_BIT_WIDTH_TAG (63).
-        assert_eq!(buffer[4] & 0x3F, SPARSE_GROUP_BIT_WIDTH_TAG);
-
-        // Slice roundtrip.
-        let mut reader = WireReader::new(&buffer);
-        let decoded = collect_packed_u32(&mut reader, values.len()).expect("sparse roundtrip");
-        assert_eq!(decoded, values);
-        assert!(reader.finish().is_ok());
-
-        // Prefix-sum `read_packed_u32_lens` roundtrip.
-        let mut offsets = Vec::with_capacity(values.len() + 1);
-        offsets.push(0u32);
-        for &v in &values {
-            offsets.push(offsets.last().unwrap() + v);
-        }
-        let mut lens_wire = Vec::new();
-        write_packed_u32_lens(&offsets, &mut lens_wire);
-        let mut lens_reader = WireReader::new(&lens_wire);
-        let decoded_offsets =
-            read_packed_u32_lens(&mut lens_reader, values.len()).expect("sparse lens roundtrip");
-        assert_eq!(decoded_offsets, offsets);
-        assert!(lens_reader.finish().is_ok());
-    }
-
-    #[test]
-    fn packed_u32_sparse_rejects_non_canonical_encodings() {
-        // Non-canonical sparse wire rejection cases (single 64-element group).
-        // 1. k == 0 rejected.
-        assert!(matches!(
-            collect_packed_u32(
-                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 0, 8]),
-                64
-            ),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // 2. Non-ascending lane indices ([5, 5]) rejected.
-        assert!(matches!(
-            collect_packed_u32(
-                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 5, 5, 200, 100]),
-                64
-            ),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // 3. Out-of-bounds lane index (64 >= 64) rejected.
-        assert!(matches!(
-            collect_packed_u32(
-                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 1, 8, 64, 200]),
-                64
-            ),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // 4. Zero delta inside sparse payload rejected.
-        assert!(matches!(
-            collect_packed_u32(
-                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 1, 2, 0, 200]),
-                64
-            ),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // 5. Sparse payload not strictly smaller than dense (bit_width=1, k=8: 2+8+1=11 >= 8)
-        //    rejected.
-        let mut reader = WireReader::new(&[
-            SPARSE_GROUP_BIT_WIDTH_TAG,
-            8,
-            1,
-            0,
-            1,
-            2,
-            3,
-            4,
-            5,
-            6,
-            7,
-            0xFF,
-        ]);
-        assert!(matches!(
-            collect_packed_u32(&mut reader, 64),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // 6. Dense FoR group rejected when Sparse FOR is strictly smaller (64 elements, min=0,
-        //    bw=8 => dense 64 B, 1 non-zero value 200 => sparse 2+1+1 = 4 B < 64 B).
-        let mut non_canon_dense = vec![0u8; 1 + 64];
-        non_canon_dense[0] = 8; // min_code = 0, dense bit_width = 8
-        non_canon_dense[1 + 7] = 200; // single non-zero delta at lane 7
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&non_canon_dense), 64),
-            Err(FrseError::CorruptBlock {
-                detail: "non-canonical dense packed integer group should use sparse encoding"
-            })
-        ));
-    }
-
-    #[test]
-    fn write_packed_matches_counting_sink() {
-        let mut mixed_u32 = vec![0u32; 200];
-        // Group 0: sparse (min=0)
-        mixed_u32[5] = 4000;
-        mixed_u32[41] = 2048;
-        // Group 1: dense (diverse values)
-        for (offset, slot) in (0u32..).zip(&mut mixed_u32[64..128]) {
-            *slot = 100 + offset * 37;
-        }
-        // Group 2: constant
-        mixed_u32[128..192].fill(77_777);
-        // Group 3: partial dense tail
-        for (offset, slot) in (0u32..).zip(&mut mixed_u32[192..200]) {
-            *slot = 10 + offset * 3;
-        }
-
-        let u32_cases: &[&[u32]] = &[
-            &[],
-            &[42],
-            &[10; 64],
-            &mixed_u32[..64],
-            &mixed_u32[64..128],
-            &mixed_u32,
-        ];
-        for &values in u32_cases {
-            let mut vec_out = Vec::new();
-            write_packed_u32_slice(values, &mut vec_out);
-
-            let mut counter = CountingSink::default();
-            write_packed_u32_slice(values, &mut counter);
-            assert_eq!(counter.written_bytes(), vec_out.len() as u64);
-
-            let mut reader = WireReader::new(&vec_out);
-            let decoded = collect_packed_u32(&mut reader, values.len()).expect("roundtrip u32");
-            assert_eq!(decoded, values);
-            assert!(reader.finish().is_ok());
-        }
-    }
-
-    #[test]
-    fn packed_u32_constant_run_rle_roundtrip_and_rejection() {
-        // 1. 65,536 all-zero elements collapse to 4 (payload_len) + 3 (const run) = 7 bytes!
-        let zeros = vec![0u32; 65_536];
-        let mut wire = Vec::new();
-        write_packed_u32_slice(&zeros, &mut wire);
-        assert_eq!(wire.len(), 7);
-        let mut counter = CountingSink::default();
-        write_packed_u32_slice(&zeros, &mut counter);
-        assert_eq!(counter.written_bytes(), 7);
-        let offsets = read_packed_u32_lens(&mut WireReader::new(&wire), 65_536).expect("lens");
-        assert_eq!(offsets.len(), 65_537);
-        assert_eq!(offsets[65_536], 0);
-
-        // 2. Mixed: 10 zero groups, 1 dense group, 5 constant(42) groups, 1 sparse group,
-        //    3 constant(100_000) groups + partial tail of 17 elements of 100_000.
-        let mut mixed = Vec::new();
-        mixed.extend(std::iter::repeat_n(0u32, 64 * 10));
-        mixed.extend(1u32..=64);
-        mixed.extend(std::iter::repeat_n(42u32, 64 * 5));
-        let mut sparse_grp = vec![10u32; 64];
-        sparse_grp[7] = 5000;
-        mixed.extend(&sparse_grp);
-        mixed.extend(std::iter::repeat_n(100_000u32, 64 * 3 + 17));
-
-        let mut mwire = Vec::new();
-        write_packed_u32_slice(&mixed, &mut mwire);
-        let mut mcounter = CountingSink::default();
-        write_packed_u32_slice(&mixed, &mut mcounter);
-        assert_eq!(mcounter.written_bytes(), mwire.len() as u64);
-
-        let dec = collect_packed_u32(&mut WireReader::new(&mwire), mixed.len()).expect("roundtrip");
-        assert_eq!(dec, mixed);
-
-        // 3. Rejection of malformed constant runs:
-        // Non-canonical run of 2 zeros (2 B == 2 separate 1-B groups).
-        let non_canon_zeros = [2u8, 0, 0, 0, CONSTANT_RUN_BIT_WIDTH_TAG, 0];
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&non_canon_zeros), 128),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // Run exceeds remaining groups (run of 5 groups for 3-group array).
-        let over_run = [2u8, 0, 0, 0, CONSTANT_RUN_BIT_WIDTH_TAG, 3];
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&over_run), 192),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        // Overlong varint in run length ([0x80, 0x00]).
-        let overlong_varint = [3u8, 0, 0, 0, CONSTANT_RUN_BIT_WIDTH_TAG, 0x80, 0x00];
-        assert!(matches!(
-            collect_packed_u32(&mut WireReader::new(&overlong_varint), 640),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-    }
-
-    #[test]
-    fn unpack_deltas_all_bit_widths_and_partial_group_lengths() {
-        const LENGTHS: [usize; 13] = [1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64];
-        for bit_width in 1u32..=32 {
-            let delta_max = if bit_width == 32 {
-                u32::MAX
-            } else {
-                (1u32 << bit_width) - 1
-            };
-            let base = if bit_width == 32 { 0 } else { 5 };
+            let base = if bit_width == 32 { 0 } else { 17 };
             for &len in &LENGTHS {
-                if len == 1 {
-                    continue;
-                }
                 let values: Vec<u32> = (0..len)
                     .map(|i| match i {
                         0 => base,
@@ -1941,22 +950,108 @@ mod tests {
                     })
                     .collect();
                 let mut wire = Vec::new();
-                write_packed_u32_slice(&values, &mut wire);
-                let mut reader = WireReader::new(&wire);
-                let decoded = collect_packed_u32(&mut reader, values.len())
-                    .expect("try_for_each_packed_u32_group");
+                let _ = write_packed_group_and_sum(&values, &mut wire);
+                let mut counter = CountingSink::default();
+                let _ = write_packed_group_and_sum(&values, &mut counter);
+                assert_eq!(counter.written_bytes(), wire.len() as u64);
+                let decoded = decode_group(&wire, len).expect("group roundtrip");
                 assert_eq!(decoded, values, "bw={bit_width} len={len}");
-                assert!(reader.finish().is_ok());
             }
         }
     }
 
     #[test]
-    fn packed_readers_reject_forged_huge_count_on_tiny_payload_without_oom() {
-        // 5-byte malformed payload (`payload_len = 1`, `raw = [0xFF]`) claiming 2B elements.
-        let forged = [1u8, 0, 0, 0, 0xFF];
-        let huge_count = 2_000_000_000usize;
-        assert!(collect_packed_u32(&mut WireReader::new(&forged), huge_count).is_err());
-        assert!(read_packed_u32_lens(&mut WireReader::new(&forged), huge_count).is_err());
+    fn packed_group_rejects_bad_bit_width_non_canonical_padding_and_overflow() {
+        assert!(matches!(
+            decode_group(&[33], 1),
+            Err(FrseError::CorruptBlock {
+                detail: "packed integer bit_width out of range"
+            })
+        ));
+        assert!(matches!(
+            decode_group(&[0x40, 0], 1),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical packed integer base width"
+            })
+        ));
+        assert!(matches!(
+            decode_group(&[0x80, 5, 0], 2),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical packed integer base width"
+            })
+        ));
+        assert!(matches!(
+            decode_group(&[0x02, 0b0000_0100], 2),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical packed integer group: width not minimal"
+            })
+        ));
+        assert!(matches!(
+            decode_group(&[0x02, 0b0000_1001], 2),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical packed integer group: base is not the minimum"
+            })
+        ));
+        assert!(matches!(
+            decode_group(&[0x01, 0b0000_0110], 2),
+            Err(FrseError::CorruptBlock {
+                detail: "packed integer group has non-zero padding bits"
+            })
+        ));
+        let mut overflow_group = vec![1u8 | (3u8 << 6)];
+        overflow_group.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_group.push(0b10);
+        assert!(matches!(
+            decode_group(&overflow_group, 2),
+            Err(FrseError::CorruptBlock {
+                detail: "packed integer value overflow"
+            })
+        ));
+    }
+
+    #[test]
+    fn packed_group_sparse_roundtrip_and_rejections() {
+        let mut values = vec![500u32; 64];
+        values[3] = 500 + 70_000;
+        values[50] = 500 + 1024;
+        let mut wire = Vec::new();
+        let sum = write_packed_group_and_sum(&values, &mut wire);
+        assert_eq!(sum, values.iter().map(|&v| u64::from(v)).sum::<u64>());
+        assert_eq!(wire[0] & 0x3F, SPARSE_GROUP_BIT_WIDTH_TAG);
+        assert_eq!(decode_group(&wire, 64).expect("sparse roundtrip"), values);
+
+        assert!(decode_group(&[SPARSE_GROUP_BIT_WIDTH_TAG, 0, 8], 64).is_err());
+        assert!(decode_group(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 5, 5, 200, 100], 64).is_err());
+        assert!(decode_group(&[SPARSE_GROUP_BIT_WIDTH_TAG, 1, 8, 64, 200], 64).is_err());
+        assert!(decode_group(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 1, 2, 0, 200], 64).is_err());
+        assert!(
+            decode_group(
+                &[
+                    SPARSE_GROUP_BIT_WIDTH_TAG,
+                    8,
+                    1,
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    0xFF
+                ],
+                64
+            )
+            .is_err()
+        );
+        let mut non_canon_dense = vec![0u8; 1 + 64];
+        non_canon_dense[0] = 8;
+        non_canon_dense[1 + 7] = 200;
+        assert!(matches!(
+            decode_group(&non_canon_dense, 64),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical dense packed integer group should use sparse encoding"
+            })
+        ));
     }
 }

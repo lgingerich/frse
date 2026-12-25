@@ -5,27 +5,21 @@
 //! [`crate::page::layout`], [`crate::codecs::mini_block`], and [`crate::util::indexed_packed`],
 //! and is locked by a byte-exact golden parity test against [`crate::FrseBuf::compressed_bytes`].
 
-use std::ops::RangeInclusive;
-
-#[cfg(test)]
-use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
 };
 use crate::config::CodecConfig;
-use crate::page::layout::{
-    AnchorMode, CHECKSUM_BYTES, DELTA16_GROUP_SIZE, ResidualMode, header_and_dir_bytes,
-};
+use crate::page::layout::{DELTA16_GROUP_SIZE, header_and_dir_bytes};
 use crate::util::bytes::lcp_len;
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
-    write_packed_group,
+    write_packed_group_and_sum,
 };
 use crate::util::{f64_to_usize, u64_to_usize};
 
 /// `IndexedPackedU32` mode tag byte + 4-byte constant value (`mode = 0`).
-const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
+pub(super) const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
 /// `IndexedPackedU32` per-group directory entry: `(wire_offset: u32, cumulative_sum: u32)`.
 const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 
@@ -76,20 +70,12 @@ pub(super) fn scale_bytes(bytes: usize, scale: f64) -> usize {
     f64_to_usize(((bytes as f64) * scale).round())
 }
 
-/// Exact wire bytes of the compact `16 + 4*k` header + section directory for `section_count`
-/// present sections.
+/// True iff a global `const_prefix` of length `cp_len` clears the standard wire break-even
+/// threshold (`cp_len >= 2` and `nonempty_rows * cp_len > 4 + cp_len + 16`).
 #[inline]
 #[must_use]
-pub(super) const fn header_and_dir_wire_len(section_count: usize) -> usize {
-    header_and_dir_bytes(section_count)
-}
-
-/// Number of present directory slots in a `WholeDictionary` wrapper block (`2` without partial
-/// validity bitmap, `3` with it).
-#[inline]
-#[must_use]
-pub(super) const fn whole_dict_section_count(has_validity_section: bool) -> usize {
-    2 + (has_validity_section as usize)
+pub(super) const fn const_prefix_clears_threshold(cp_len: usize, nonempty_rows: usize) -> bool {
+    cp_len >= 2 && nonempty_rows.saturating_mul(cp_len) > 4 + cp_len + 16
 }
 
 /// Exact wire bytes of an uncompressed zero-copy `Direct + Raw`/`Empty` embedded `dict_page`
@@ -101,98 +87,27 @@ pub(super) const fn flat_dict_page_wire_len(
     row_lens_wire: usize,
     unique_bytes: usize,
 ) -> usize {
-    let raw_nonempty = unique_bytes > 0;
-    let slots = framed_section_count(FramedSectionSpec {
-        anchor_mode: AnchorMode::Direct,
-        residual_mode: if raw_nonempty {
-            ResidualMode::Raw
-        } else {
-            ResidualMode::Empty
-        },
-        row_count,
-        prefix: FramedPrefixSpec::None,
-        has_validity_section: false,
-        has_exceptions: false,
-        has_raw_payload: raw_nonempty,
-    });
-    header_and_dir_wire_len(slots) + row_lens_wire + unique_bytes
+    let slots = (row_count > 0) as usize + (unique_bytes > 0) as usize;
+    header_and_dir_bytes(slots) + row_lens_wire + unique_bytes
 }
 
-/// Optional `CONST_PREFIX` section presence on a `Framed` block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FramedPrefixSpec {
-    None,
-    ConstPrefix,
-}
+/// Zero-alloc [`PackedValues`] adapter mapping any slice `&[T]` to `u32` lengths via `F`.
+pub(super) struct MappedLens<'a, T, F: Fn(&T) -> u32>(pub(super) &'a [T], pub(super) F);
 
-impl FramedPrefixSpec {
-    #[inline]
-    pub(super) const fn from_bool(has_const_prefix: bool) -> Self {
-        if has_const_prefix {
-            Self::ConstPrefix
-        } else {
-            Self::None
-        }
+impl<T, F: Fn(&T) -> u32> PackedValues for MappedLens<'_, T, F> {
+    fn count(&self) -> usize {
+        self.0.len()
     }
-}
-
-/// Section-presence specification for a `Framed` block (`Direct` or `Delta16`).
-#[derive(Clone, Copy)]
-pub(super) struct FramedSectionSpec {
-    pub(super) anchor_mode: AnchorMode,
-    pub(super) residual_mode: ResidualMode,
-    pub(super) row_count: u32,
-    pub(super) prefix: FramedPrefixSpec,
-    pub(super) has_validity_section: bool,
-    pub(super) has_exceptions: bool,
-    pub(super) has_raw_payload: bool,
-}
-
-/// Number of present directory slots in a `Framed` block (`Direct` or `Delta16`).
-#[inline]
-#[must_use]
-pub(super) const fn framed_section_count(spec: FramedSectionSpec) -> usize {
-    let has_rows = spec.row_count > 0;
-    let has_const_prefix = matches!(spec.prefix, FramedPrefixSpec::ConstPrefix);
-    let has_aux = matches!(spec.anchor_mode, AnchorMode::Delta16);
-    let mut count = (spec.has_validity_section as usize)
-        + (has_const_prefix as usize)
-        + (has_aux as usize)
-        + (has_rows as usize);
-    count += match spec.residual_mode {
-        ResidualMode::Empty => 0,
-        ResidualMode::Raw => spec.has_raw_payload as usize,
-        ResidualMode::Symbol => 1 + (has_rows as usize),
-        ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
-            1 + (has_rows as usize) + (spec.has_exceptions as usize)
+    fn group<'b>(
+        &self,
+        range: std::ops::Range<usize>,
+        scratch: &'b mut [u32; PACKED_GROUP_SIZE],
+    ) -> &'b [u32] {
+        let len = range.len();
+        for (dst, item) in scratch[..len].iter_mut().zip(&self.0[range]) {
+            *dst = (self.1)(item);
         }
-        ResidualMode::RowLz => has_rows as usize,
-    };
-    count
-}
-
-/// Exact wire bytes of the optional trailing CRC32C checksum (`4` when enabled, `0` otherwise).
-#[inline]
-#[must_use]
-pub(super) const fn checksum_wire_len(has_checksum: bool) -> usize {
-    if has_checksum { CHECKSUM_BYTES } else { 0 }
-}
-
-/// Exact wire bytes of `[0] VALIDITY` for a block with `row_count` rows and `null_count` NULLs.
-///
-/// Empty when `!store_validity`, when there are no NULLs, or when every row is NULL
-/// (`FLAG_ALL_NULL` omits the bitmap).
-#[inline]
-#[must_use]
-pub(super) const fn validity_wire_len(
-    row_count: usize,
-    null_count: usize,
-    store_validity: bool,
-) -> usize {
-    if store_validity && null_count > 0 && null_count < row_count {
-        row_count.div_ceil(8)
-    } else {
-        0
+        &scratch[..len]
     }
 }
 
@@ -203,7 +118,7 @@ pub(super) const fn validity_wire_len(
 /// Exact or scaled [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length
 /// for `full_count` values extrapolating from `values` (zero heap allocations). Returns the exact
 /// byte length when `values.count() == full_count` and `active_groups >= full_groups`.
-fn estimate_indexed_packed_scaled_with_nulls(
+pub(super) fn estimate_indexed_packed_scaled_with_nulls(
     values: &(impl PackedValues + ?Sized),
     full_count: usize,
     has_nulls: bool,
@@ -220,18 +135,16 @@ fn estimate_indexed_packed_scaled_with_nulls(
     let mut sink = CountingSink::default();
     let mut first_value: Option<u32> = None;
     let mut all_equal = true;
-    let mut start = 0usize;
-    while start < sample_count {
-        let end = (start + PACKED_GROUP_SIZE).min(sample_count);
-        let group = values.group(start..end, &mut scratch);
+    for start in (0..sample_count).step_by(PACKED_GROUP_SIZE) {
+        let group = values.group(
+            start..(start + PACKED_GROUP_SIZE).min(sample_count),
+            &mut scratch,
+        );
         if all_equal {
             let first = *first_value.get_or_insert(group[0]);
-            if group.iter().any(|&v| v != first) {
-                all_equal = false;
-            }
+            all_equal = group.iter().all(|&v| v == first);
         }
-        write_packed_group(group, &mut sink);
-        start = end;
+        let _ = write_packed_group_and_sum(group, &mut sink);
     }
     let exact_full = sample_count == full_count;
     let missed_null_breaks_constant =
@@ -239,45 +152,31 @@ fn estimate_indexed_packed_scaled_with_nulls(
     if all_equal && !missed_null_breaks_constant {
         return INDEXED_PACKED_CONSTANT_BYTES;
     }
-    if full_count <= PACKED_GROUP_SIZE {
-        let group_bytes = if exact_full {
-            u64_to_usize(sink.written_bytes())
-        } else if all_equal && missed_null_breaks_constant {
-            let first = first_value.expect("non-empty sample sets first_value");
-            packed_group_wire_len(full_count, 0..=first)
-        } else {
-            f64_to_usize(
-                ((sink.written_bytes() as f64) * (full_count as f64) / (sample_count as f64))
-                    .ceil(),
-            )
-        };
-        return 1 + group_bytes;
-    }
+    let scale_ceil = |slots: usize| {
+        f64_to_usize(
+            ((sink.written_bytes() as f64) * (slots as f64) / (sample_count as f64)).ceil(),
+        )
+    };
     let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
     let active_groups = active_groups.min(full_groups);
     let inactive_groups = full_groups - active_groups;
     let group_bytes = if exact_full && inactive_groups == 0 {
         u64_to_usize(sink.written_bytes())
+    } else if all_equal && missed_null_breaks_constant && full_count <= PACKED_GROUP_SIZE {
+        packed_group_wire_len(full_count, 0..=first_value.expect("non-empty sample"))
     } else if inactive_groups == 0 {
-        f64_to_usize(
-            ((sink.written_bytes() as f64) * (full_count as f64) / (sample_count as f64)).ceil(),
-        )
+        scale_ceil(full_count)
     } else {
         let active_slots = active_groups
             .saturating_mul(PACKED_GROUP_SIZE)
             .min(full_count);
-        let active_bytes = f64_to_usize(
-            ((sink.written_bytes() as f64) * (active_slots as f64) / (sample_count as f64)).ceil(),
-        );
-        let inactive_bytes = inactive_groups * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0);
-        active_bytes + inactive_bytes
+        scale_ceil(active_slots) + inactive_groups * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
     };
     1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + group_bytes
 }
 
 /// Exact [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
-/// element lengths derived from monotonic prefix-sum `offsets` (`offsets.len() == count + 1`,
-/// zero heap allocations).
+/// element lengths derived from monotonic prefix-sum `offsets`.
 #[must_use]
 pub(super) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
     let lens = PackedLens::new(offsets);
@@ -291,154 +190,26 @@ pub(super) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
 }
 
 /// Scaled `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
-/// `sample_values`. Returns the exact byte length when `sample_values.len() == full_count`.
+/// `values`.
 #[must_use]
-pub(super) fn estimate_indexed_packed_u32_slice_scaled(
-    sample_values: &[u32],
+pub(super) fn estimate_indexed_packed_scaled(
+    values: &(impl PackedValues + ?Sized),
     full_count: usize,
 ) -> usize {
     estimate_indexed_packed_scaled_with_nulls(
-        sample_values,
+        values,
         full_count,
         false,
         full_count.div_ceil(PACKED_GROUP_SIZE),
     )
 }
 
-/// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` values
-/// extrapolating from `sample_values` drawn from `active_groups` valid-bearing 64-element groups.
-#[must_use]
-pub(super) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
-    sample_values: &[u32],
-    full_count: usize,
-    has_nulls: bool,
-    active_groups: usize,
-) -> usize {
-    estimate_indexed_packed_scaled_with_nulls(sample_values, full_count, has_nulls, active_groups)
-}
-
-/// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` lengths
-/// extrapolating from sample prefix-sum `sample_offsets` drawn from `active_groups` valid-bearing
-/// 64-element groups.
-#[must_use]
-pub(super) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
-    sample_offsets: &[u32],
-    full_count: usize,
-    has_nulls: bool,
-    active_groups: usize,
-) -> usize {
-    if full_count == 0 {
-        return 0;
-    }
-    if sample_offsets.len() <= 1 {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    estimate_indexed_packed_scaled_with_nulls(
-        &PackedLens::new(sample_offsets),
-        full_count,
-        has_nulls,
-        active_groups,
-    )
-}
-
-/// Exact wire bytes of a `Delta16 + Symbol` `IndexedPackedU32` token-count floor.
-///
-/// When `has_zero_suffix_rows` is true, every active 64-row group mixes `Delta16` leaders
-/// (`>= 1` token) with zero-suffix duplicate rows (`0` tokens), ruling out `mode = 0` (`Constant`)
-/// and requiring at least a `0..=1` FoR group per active group plus a `0..=0` group per inactive
-/// all-NULL group.
-#[inline]
-#[must_use]
-pub(super) const fn delta16_symbol_tok_counts_floor(
-    row_count: usize,
-    active_groups: usize,
-    has_zero_suffix_rows: bool,
-) -> usize {
-    if row_count == 0 {
-        return 0;
-    }
-    if !has_zero_suffix_rows {
-        return INDEXED_PACKED_CONSTANT_BYTES + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD;
-    }
-    let full_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
-    let active = if active_groups < full_groups {
-        active_groups
-    } else {
-        full_groups
-    };
-    let inactive = full_groups - active;
-    1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
-        + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
-        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
-        + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
-}
-
-/// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
-#[must_use]
-pub(super) const fn estimate_indexed_packed_u32_range(
-    count: usize,
-    values: RangeInclusive<u32>,
-) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    if *values.start() == *values.end() {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    let full_groups = count / PACKED_GROUP_SIZE;
-    let tail_len = count % PACKED_GROUP_SIZE;
-    let full_bytes = if full_groups > 0 {
-        full_groups * packed_group_wire_len(PACKED_GROUP_SIZE, *values.start()..=*values.end())
-    } else {
-        0
-    };
-    let tail_bytes = if tail_len > 0 {
-        packed_group_wire_len(tail_len, values)
-    } else {
-        0
-    };
-    let group_bytes = full_bytes + tail_bytes;
-    if count <= PACKED_GROUP_SIZE {
-        1 + group_bytes
-    } else {
-        let total_groups = count.div_ceil(PACKED_GROUP_SIZE);
-        1 + total_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + group_bytes
-    }
-}
-
 // ================================================================================================
 // MiniBlockIds (inline-sparse indexed wire layout)
 // ================================================================================================
 
-/// Exact `MiniBlockIds` wire length matching `MiniBlockIds::indexed_wire_len`.
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(super) const fn mini_block_ids_wire_len(
-    row_count: usize,
-    dict_count: usize,
-    packed_data_len: usize,
-) -> usize {
-    if dict_count <= 1 {
-        return MINI_BLOCK_HEADER_BYTES;
-    }
-    let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
-    let const_stride = if dict_count <= MINI_CONST_U16_MAX_DICT {
-        size_of::<u16>()
-    } else {
-        size_of::<u32>()
-    };
-    let off_stride = if packed_data_len == 0 {
-        0
-    } else if packed_data_len <= u16::MAX as usize {
-        size_of::<u16>()
-    } else {
-        size_of::<u32>()
-    };
-    MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_data_len
-}
-
-/// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
+/// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering, accounting for
+/// `GroupKind::Sparse` savings on non-constant groups via sampled `chunk_exception_rates`.
 #[must_use]
 pub(super) fn estimate_mini_block_ids_wire(
     row_count: usize,
@@ -455,33 +226,30 @@ pub(super) fn estimate_mini_block_ids_wire(
     let nonconstant_bytes_average = if chunk_exception_rates.is_empty() || group_rows <= 1 {
         dense_group_bytes as f64
     } else {
-        let mut sum_bytes = 0.0f64;
-        for &exception_rate in chunk_exception_rates {
-            let exception_count = f64_to_usize(
-                ((group_rows as f64) * f64::from(exception_rate))
-                    .round()
-                    .clamp(1.0, (group_rows - 1) as f64),
-            );
-            let sparse_bytes = sparse_group_wire_len(exception_count, bit_width);
-            sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
-        }
+        let sum_bytes: f64 = chunk_exception_rates
+            .iter()
+            .map(|&rate| {
+                let exc = f64_to_usize(
+                    ((group_rows as f64) * f64::from(rate))
+                        .round()
+                        .clamp(1.0, (group_rows - 1) as f64),
+                );
+                dense_group_bytes.min(sparse_group_wire_len(exc, bit_width)) as f64
+            })
+            .sum();
         sum_bytes / (chunk_exception_rates.len() as f64)
     };
     let packed_estimate = f64_to_usize(
         ((group_count as f64) * (1.0 - constant_fraction) * nonconstant_bytes_average).round(),
     );
-    // bit_width <= 14 guarantees dict_count <= 16_384 <= MINI_CONST_U16_MAX_DICT.
-    let const_stride = if bit_width <= 14 {
-        size_of::<u16>()
-    } else {
-        size_of::<u32>()
-    };
+    // bit_width <= 14 guarantees dict_count <= 16_384 <= MINI_CONST_U16_MAX_DICT (0x7FFE).
+    let const_stride = if bit_width <= 14 { 2 } else { 4 };
     let off_stride = if packed_estimate == 0 {
         0
     } else if packed_estimate <= usize::from(u16::MAX) {
-        size_of::<u16>()
+        2
     } else {
-        size_of::<u32>()
+        4
     };
     MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_estimate
 }
@@ -491,27 +259,14 @@ pub(super) fn estimate_mini_block_ids_wire(
 // ================================================================================================
 
 /// Exact wire bytes of the per-group `u32` offset directory (`4 * ceil(row_count / 64)`)
-/// stored at the start of `[7] RESIDUALS` for `Radix` modes.
+/// stored at the start of `[5] RESIDUALS` for `Radix` modes.
 #[inline]
 #[must_use]
 pub(super) const fn group_offsets_wire_len(row_count: usize) -> usize {
     row_count.div_ceil(PACKED_GROUP_SIZE) * size_of::<u32>()
 }
 
-/// Exact wire bytes of a `Radix` residual across `[2] RADIX_META`, `[6] EXCEPTIONS`, and
-/// `[7] RESIDUALS`: `meta_bytes + 4 * G + packed_payload_bytes + exception_wire_bytes`.
-#[inline]
-#[must_use]
-pub(super) const fn radix_residual_wire_len(
-    row_count: usize,
-    meta_bytes: usize,
-    packed_payload_bytes: usize,
-    exception_wire_bytes: usize,
-) -> usize {
-    meta_bytes + group_offsets_wire_len(row_count) + packed_payload_bytes + exception_wire_bytes
-}
-
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Raw`.
+/// Exact wire bytes of `[5] RESIDUALS` for `ResidualMode::Raw`.
 ///
 /// When `has_group_offsets` is true (`const_prefix` combined with zero-length NULL/empty rows)
 /// and `total_residual_bytes > 0`, a `4 * ceil(row_count / 64)`-byte per-group offset directory
@@ -532,30 +287,7 @@ pub(super) const fn raw_residual_wire_len(
     }
 }
 
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Symbol`:
-/// `stream_len (4) + stream_bytes + tok_counts_wire_len`.
-#[inline]
-#[must_use]
-const fn symbol_residual_section_wire_len(
-    stream_bytes: usize,
-    tok_counts_wire_len: usize,
-) -> usize {
-    size_of::<u32>() + stream_bytes + tok_counts_wire_len
-}
-
-/// Exact wire bytes of a `Symbol` residual across `[1] SYMBOL_TABLE` + `[7] RESIDUALS`:
-/// `symbol_table_wire_len + 4 + stream_bytes + tok_counts_wire_len`.
-#[inline]
-#[must_use]
-pub(super) const fn symbol_residual_total_wire_len(
-    symbol_table_wire_len: usize,
-    stream_bytes: usize,
-    tok_counts_wire_len: usize,
-) -> usize {
-    symbol_table_wire_len + symbol_residual_section_wire_len(stream_bytes, tok_counts_wire_len)
-}
-
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::RowLz`:
+/// Exact wire bytes of `[5] RESIDUALS` for `ResidualMode::RowLz`:
 /// `dict_len (2) + dict_bytes + stream_len (4) + stream_bytes + offsets_wire_len`.
 #[inline]
 #[must_use]
@@ -615,12 +347,69 @@ pub(super) fn for_each_delta16_group_row_stripped<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
     use crate::page::layout::{
-        FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_EXCEPTIONS,
-        SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY,
-        ValidatedLayout,
+        AnchorMode, CHECKSUM_BYTES, FramedLayout, ResidualLayout, ResidualMode, SLOT_DICT_IDS,
+        SLOT_DICT_PAGE, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS,
+        SLOT_SYMBOL_TABLE, SLOT_VALIDITY, ValidatedLayout,
     };
     use crate::page::{EncodeInput, FrseCodec};
+
+    const fn framed_section_count(
+        anchor_mode: AnchorMode,
+        residual_mode: ResidualMode,
+        row_count: usize,
+        has_const_prefix: bool,
+        has_validity_section: bool,
+        has_extra_slot: bool,
+    ) -> usize {
+        let has_rows = row_count > 0;
+        let base = (has_validity_section as usize)
+            + (has_const_prefix as usize)
+            + (matches!(anchor_mode, AnchorMode::Delta16) as usize)
+            + (has_rows as usize);
+        base + match residual_mode {
+            ResidualMode::Empty => 0,
+            ResidualMode::Raw => has_extra_slot as usize,
+            ResidualMode::Symbol => 1 + (has_rows as usize),
+            ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
+                1 + (has_rows as usize) + (has_extra_slot as usize)
+            }
+            ResidualMode::RowLz => has_rows as usize,
+        }
+    }
+
+    const fn validity_wire_len(row_count: usize, null_count: usize, store_validity: bool) -> usize {
+        if store_validity && null_count > 0 && null_count < row_count {
+            row_count.div_ceil(8)
+        } else {
+            0
+        }
+    }
+
+    const fn mini_block_ids_wire_len(
+        row_count: usize,
+        dict_count: usize,
+        packed_data_len: usize,
+    ) -> usize {
+        if dict_count <= 1 {
+            return MINI_BLOCK_HEADER_BYTES;
+        }
+        let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
+        let const_stride = if dict_count <= MINI_CONST_U16_MAX_DICT {
+            2
+        } else {
+            4
+        };
+        let off_stride = if packed_data_len == 0 {
+            0
+        } else if packed_data_len <= u16::MAX as usize {
+            2
+        } else {
+            4
+        };
+        MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_data_len
+    }
 
     fn read_slot(bytes: &[u8], slot: usize) -> usize {
         let mask = bytes[5];
@@ -656,14 +445,13 @@ mod tests {
                     u32::from_le_bytes([res_bytes[0], res_bytes[1], res_bytes[2], res_bytes[3]])
                         as usize;
                 let tok_len = res_bytes.len() - (4 + stream_len);
-                let expected_res = symbol_residual_section_wire_len(stream_len, tok_len);
+                let expected_res = size_of::<u32>() + stream_len + tok_len;
                 assert_eq!(
                     read_slot(bytes, SLOT_RESIDUALS),
                     expected_res,
                     "{label}: Symbol SLOT_RESIDUALS"
                 );
-                let expected_total =
-                    symbol_residual_total_wire_len(symbol_table.len as usize, stream_len, tok_len);
+                let expected_total = symbol_table.len as usize + expected_res;
                 assert_eq!(
                     read_slot(bytes, SLOT_SYMBOL_TABLE) + read_slot(bytes, SLOT_RESIDUALS),
                     expected_total,
@@ -679,8 +467,13 @@ mod tests {
             } => {
                 let meta_len = meta.len as usize;
                 let exc_len = exceptions.map_or(0, |s| s.len as usize);
-                let packed_len = payload.len as usize - group_offsets_wire_len(row_count);
-                let expected = radix_residual_wire_len(row_count, meta_len, packed_len, exc_len);
+                let raw_packed_len = payload.len as usize - group_offsets_wire_len(row_count);
+                let packed_len =
+                    raw_packed_len.saturating_sub(crate::codecs::radix::RADIX_WIRE_TAIL_PAD);
+                let tail_pad =
+                    usize::from(packed_len > 0) * crate::codecs::radix::RADIX_WIRE_TAIL_PAD;
+                let expected =
+                    meta_len + group_offsets_wire_len(row_count) + packed_len + tail_pad + exc_len;
                 assert_eq!(
                     read_slot(bytes, SLOT_RADIX_META)
                         + read_slot(bytes, SLOT_EXCEPTIONS)
@@ -723,22 +516,21 @@ mod tests {
             framed.residuals,
             ResidualLayout::Raw { payload } if !payload.is_empty()
         );
-        let section_count = framed_section_count(FramedSectionSpec {
-            anchor_mode: framed.header.anchor_mode,
-            residual_mode: framed.header.residual_mode,
-            row_count: framed.header.num_rows,
-            prefix: FramedPrefixSpec::from_bool(framed.const_prefix.is_some()),
-            has_validity_section: has_val,
-            has_exceptions: framed.header.has_exceptions(),
-            has_raw_payload,
-        });
+        let section_count = framed_section_count(
+            framed.header.anchor_mode,
+            framed.header.residual_mode,
+            framed.header.num_rows as usize,
+            framed.const_prefix.is_some(),
+            has_val,
+            framed.header.has_exceptions() || has_raw_payload,
+        );
         assert_eq!(
             framed.header.section_mask.count_ones() as usize,
             section_count,
             "{label}: section_count"
         );
-        let mut total = header_and_dir_wire_len(section_count)
-            + checksum_wire_len(framed.header.has_checksum())
+        let mut total = header_and_dir_bytes(section_count)
+            + usize::from(framed.header.has_checksum()) * CHECKSUM_BYTES
             + expected_validity;
 
         let (mut decoded, mut decoded_offs) = (Vec::new(), Vec::new());
@@ -793,8 +585,8 @@ mod tests {
             section_count,
             "{label}: constant section_count"
         );
-        let total = header_and_dir_wire_len(section_count)
-            + checksum_wire_len(header.has_checksum())
+        let total = header_and_dir_bytes(section_count)
+            + usize::from(header.has_checksum()) * CHECKSUM_BYTES
             + expected_validity
             + value.len as usize;
         assert_eq!(
@@ -830,7 +622,7 @@ mod tests {
                     expected_validity,
                     "{label}: SLOT_VALIDITY"
                 );
-                let section_count = whole_dict_section_count(has_val);
+                let section_count = 2 + usize::from(has_val);
                 assert_eq!(
                     header.section_mask.count_ones() as usize,
                     section_count,
@@ -858,8 +650,8 @@ mod tests {
                     mini_block_ids_wire_len(row_count, dict_count, view.packed_data_len());
                 assert_eq!(read_slot(bytes, SLOT_DICT_IDS), ids_len, "{label}: ids");
 
-                let total = header_and_dir_wire_len(section_count)
-                    + checksum_wire_len(header.has_checksum())
+                let total = header_and_dir_bytes(section_count)
+                    + usize::from(header.has_checksum()) * CHECKSUM_BYTES
                     + expected_validity
                     + dict_page.len as usize
                     + ids_len;

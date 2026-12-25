@@ -337,10 +337,8 @@ fn check_decodes(page: FrsePage<'_>, expected: &[Option<&[u8]>], case: &Case) {
         );
     }
 
-    // Pinned decoder + views parity.
-    let pinned = page
-        .into_pinned()
-        .expect("valid page must open into_pinned");
+    // Decoder + views parity.
+    let pinned = page.decode();
     pinned.all(&mut output, &mut offsets);
     assert_rows(
         &output,

@@ -242,7 +242,7 @@ fn row_lz_wire_corruption_truncation_and_forged_ascii_rejected() {
     assert!(FrsePage::open(&forged_ascii, &opts).is_err());
 
     // 2. Corrupting dict_len > 32 KiB must be rejected.
-    let (res_off, res_len) = section_span(wire, 7).expect("SLOT_RESIDUALS present");
+    let (res_off, res_len) = section_span(wire, 5).expect("SLOT_RESIDUALS present");
     let mut bad_dict_len = wire.to_vec();
     bad_dict_len[res_off..res_off + 2].copy_from_slice(&40_000u16.to_le_bytes());
     assert!(FrsePage::open(&bad_dict_len, &opts).is_err());

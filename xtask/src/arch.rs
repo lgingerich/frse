@@ -716,14 +716,7 @@ fn check_decode_dag(
     let (Some(f), Some(t)) = (edge.from_mod.get(2), edge.to_mod.get(2)) else {
         return;
     };
-    let siblings = [
-        "framed",
-        "whole_dict",
-        "single_row",
-        "gather",
-        "views",
-        "pinned",
-    ];
+    let siblings = ["framed", "whole_dict", "single_row", "gather", "views"];
     if f == t || !siblings.contains(&f.as_str()) || !siblings.contains(&t.as_str()) {
         return;
     }
@@ -731,7 +724,6 @@ fn check_decode_dag(
         "framed" | "whole_dict" | "single_row" => &[],
         "gather" => &["single_row"],
         "views" => &["framed", "whole_dict", "single_row", "gather"],
-        "pinned" => &["framed", "whole_dict", "single_row", "gather", "views"],
         _ => return,
     };
     if !allowed.contains(&t.as_str()) {

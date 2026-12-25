@@ -1,10 +1,9 @@
-use super::single_row::{RowTargets, decode_framed_targets};
-use super::{PageDecoder, unpack_all_offsets};
+use super::single_row::{GroupCachedLens, RowTargets, decode_framed_targets};
+use super::{for_each_mask_bit, try_with_materialized_dict};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{FramedPage, PageValidity, WholeDictPage};
-use crate::util::bitmap::{BITMAP_WORD_BITS, word_tail_mask};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::slop::with_slop_vec;
@@ -23,17 +22,24 @@ pub(super) fn checked_next_offset(current: usize, add: usize) -> Result<u32, Frs
         })
 }
 
-pub(super) fn gather_whole_dict_ids(
+fn gather_from_dict_table(
     validity: PageValidity<'_>,
     ids_view: MiniBlockIdsView<'_>,
     row_ids: &[u32],
+    (dict_data, dict_offsets): (&[u8], &[u32]),
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    mut emit_dict_id: impl FnMut(u32, &mut Vec<u8>) -> Result<u32, FrseError>,
 ) -> Result<(), FrseError> {
+    output.clear();
     for_each_whole_dict_id(validity, ids_view, row_ids, |did| {
         let next = match did {
-            Some(did) => emit_dict_id(did, output)?,
+            Some(did) => {
+                let i = did as usize;
+                let entry = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
+                let next = checked_next_offset(output.len(), entry.len())?;
+                output.extend_from_slice(entry);
+                next
+            }
             None => narrow(output.len()),
         };
         row_offsets.push(next);
@@ -49,81 +55,73 @@ pub(super) fn decode_indices_whole_dict(
 ) -> Result<(), FrseError> {
     let validity = wd.page.page_validity();
     let ids_view = wd.ids_view()?;
-    let dict_count = wd.dict_count() as usize;
-
-    if let (Some(flat_bytes), _) = wd.flat_payload() {
-        let dict_row_lens = wd.dict_row_lens()?;
-        output.clear();
-        if row_ids.len() >= (dict_count / 4).max(16) {
-            let mut offsets = Vec::new();
-            let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
-            return gather_whole_dict_ids(
-                validity,
-                ids_view,
-                row_ids,
-                output,
-                row_offsets,
-                |did, out| {
-                    let i = did as usize;
-                    let entry = &flat_bytes[offsets[i] as usize..offsets[i + 1] as usize];
-                    let next = checked_next_offset(out.len(), entry.len())?;
-                    out.extend_from_slice(entry);
-                    Ok(next)
-                },
-            );
-        }
-        return gather_whole_dict_ids(
+    if let Some(res) = try_with_materialized_dict(wd, row_ids.len(), (4, 8), (16, 32), |dict| {
+        gather_from_dict_table(
             validity,
             ids_view,
             row_ids,
+            (dict.data, dict.offsets),
             output,
             row_offsets,
-            |did, out| {
-                let (off, len) = dict_row_lens.offset_and_len_at(did as usize);
-                let next = checked_next_offset(out.len(), len as usize)?;
-                out.extend_from_slice(&flat_bytes[off as usize..(off + len) as usize]);
-                Ok(next)
-            },
-        );
+        )
+    })? {
+        return res;
     }
-
-    let dict_page = wd.dict_page();
-    // Bulk-decoding a compressed dictionary in SIMD runs ~5–10 GB/s, whereas random-accessing
-    // `dict_count / 8` entries touches >99.9% of 64-entry groups and ~88% of 16-entry Delta16
-    // groups. Below that threshold, hoist `decode_framed_targets` once over the gathered dict IDs
-    // so `SymbolTable` / section views are opened once instead of per row.
-    if row_ids.len() >= (dict_count / 8).max(32) {
-        let mut dict_data = Vec::new();
-        let mut dict_offsets = Vec::new();
-        PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
-        output.clear();
-        return gather_whole_dict_ids(
-            validity,
-            ids_view,
-            row_ids,
-            output,
-            row_offsets,
-            |did, out| {
-                let i = did as usize;
-                let entry = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
-                let next = checked_next_offset(out.len(), entry.len())?;
-                out.extend_from_slice(entry);
-                Ok(next)
-            },
-        );
-    }
-
-    decode_indices_whole_dict_sparse_compressed(
-        wd,
+    let dict_fp = wd.dict_framed();
+    let dict_row_lens = wd.dict_row_lens()?;
+    let offsets_start = row_offsets.len() - 1;
+    let mut dict_ids = Vec::with_capacity(row_ids.len());
+    let (total_bytes, _) = collect_sparse_dict_ids_and_offsets(
         validity,
         ids_view,
+        dict_row_lens,
         row_ids,
-        output,
+        &mut dict_ids,
         row_offsets,
+    )?;
+    decode_framed_gather_into(
+        dict_fp,
+        dict_row_lens,
+        (&dict_ids, &row_offsets[offsets_start..]),
+        (0, total_bytes),
+        output,
     )
 }
 
-/// Collect `(dict_ids, cumulative_offsets)` for sparse compressed `WholeDictionary` gathers,
+fn decode_framed_gather_into(
+    fp: FramedPage<'_>,
+    lens: IndexedPackedU32<'_>,
+    (row_ids, offsets): (&[u32], &[u32]),
+    (base_len, total_bytes): (usize, usize),
+    output: &mut Vec<u8>,
+) -> Result<(), FrseError> {
+    if total_bytes == 0 {
+        if base_len == 0 {
+            output.clear();
+        }
+        return Ok(());
+    }
+    let plens = fp.delta16_prefix_lens()?;
+    let res = with_slop_vec(output, base_len, total_bytes, |buf| {
+        decode_framed_targets(
+            fp,
+            lens,
+            plens,
+            RowTargets::Gather {
+                row_ids,
+                offsets,
+                output: buf,
+            },
+        )
+    });
+    if let Err(err) = res {
+        output.truncate(base_len);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Collect `(dict_ids, cumulative_offsets)` for sparse `WholeDictionary` gathers,
 /// returning `(total_bytes, has_outlined)`.
 pub(super) fn collect_sparse_dict_ids_and_offsets(
     validity: PageValidity<'_>,
@@ -155,113 +153,31 @@ pub(super) fn collect_sparse_dict_ids_and_offsets(
     Ok((pos, has_outlined))
 }
 
-fn decode_indices_whole_dict_sparse_compressed(
-    wd: WholeDictPage<'_>,
-    validity: PageValidity<'_>,
-    ids_view: MiniBlockIdsView<'_>,
-    row_ids: &[u32],
-    output: &mut Vec<u8>,
-    row_offsets: &mut Vec<u32>,
-) -> Result<(), FrseError> {
-    let dict_fp = wd.dict_framed();
-    let dict_row_lens = wd.dict_row_lens()?;
-    let dict_plens = dict_fp.delta16_prefix_lens()?;
-    assert!(
-        !row_offsets.is_empty(),
-        "row_offsets must contain initial 0 sentinel"
-    );
-    let offsets_start = row_offsets.len() - 1;
-    let mut dict_ids = Vec::with_capacity(row_ids.len());
-    let (total_bytes, _) = collect_sparse_dict_ids_and_offsets(
-        validity,
-        ids_view,
-        dict_row_lens,
-        row_ids,
-        &mut dict_ids,
-        row_offsets,
-    )?;
-    if total_bytes == 0 {
-        output.clear();
-        return Ok(());
-    }
-    let res = with_slop_vec(output, 0, total_bytes, |buf| {
-        decode_framed_targets(
-            dict_fp,
-            dict_row_lens,
-            dict_plens,
-            RowTargets::Gather {
-                row_ids: &dict_ids,
-                offsets: &row_offsets[offsets_start..],
-                output: buf,
-            },
-        )
-    });
-    if let Err(err) = res {
-        output.clear();
-        return Err(err);
-    }
-    Ok(())
-}
-
+/// Precompute cumulative gather offsets starting from `base_len`, returning
+/// `(total_added_bytes, has_outlined)`.
 pub(super) fn precompute_gather_offsets(
     validity: PageValidity<'_>,
     lens: IndexedPackedU32<'_>,
     row_ids: &[u32],
     base_len: usize,
     row_offsets: &mut Vec<u32>,
-) -> Result<usize, FrseError> {
+) -> Result<(usize, bool), FrseError> {
     let mut pos = base_len;
-    let mut cached_lens = super::single_row::GroupCachedLens::new(lens);
+    let mut has_outlined = false;
+    let mut cached_lens = GroupCachedLens::new(lens);
     for &id in row_ids {
         let row_idx = id as usize;
         if !validity.is_valid(row_idx) {
             row_offsets.push(narrow(pos));
             continue;
         }
-        let next = checked_next_offset(pos, cached_lens.len_at(row_idx))?;
+        let rlen = cached_lens.len_at(row_idx);
+        has_outlined |= rlen > 12;
+        let next = checked_next_offset(pos, rlen)?;
         pos = next as usize;
         row_offsets.push(next);
     }
-    Ok(pos - base_len)
-}
-
-#[inline(always)]
-pub(super) fn for_each_tile_mask_bit(
-    tile_mask: &[u64],
-    tile_len: usize,
-    mut visit: impl FnMut(usize) -> Result<(), FrseError>,
-) -> Result<(), FrseError> {
-    assert_eq!(
-        tile_mask.len(),
-        tile_len.div_ceil(BITMAP_WORD_BITS),
-        "tile_mask word count must match tile_len"
-    );
-    for (w, &word) in tile_mask.iter().enumerate() {
-        let word_base = w * BITMAP_WORD_BITS;
-        let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
-        let mut m = word & word_tail_mask(bits);
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            m &= m - 1;
-            visit(word_base + lane)?;
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-pub(super) fn count_tile_mask_bits(tile_mask: &[u64], tile_len: usize) -> usize {
-    assert_eq!(
-        tile_mask.len(),
-        tile_len.div_ceil(BITMAP_WORD_BITS),
-        "tile_mask word count must match tile_len"
-    );
-    let mut total = 0usize;
-    for (w, &word) in tile_mask.iter().enumerate() {
-        let bits = (tile_len - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-        total += (word & word_tail_mask(bits)).count_ones() as usize;
-    }
-    total
+    Ok((pos - base_len, has_outlined))
 }
 
 #[inline]
@@ -272,7 +188,7 @@ pub(super) fn collect_tile_ids(
     out: &mut Vec<u32>,
 ) {
     out.clear();
-    let _ = for_each_tile_mask_bit(tile_mask, tile_len, |local| {
+    let _ = for_each_mask_bit(tile_mask, tile_len, |local| {
         out.push(tile_start + narrow::<u32, _>(local));
         Ok(())
     });
@@ -286,7 +202,7 @@ pub(super) fn compact_masked_tile(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    for_each_tile_mask_bit(tile_mask, tile_len, |local| {
+    for_each_mask_bit(tile_mask, tile_len, |local| {
         let s = tile_offs[local] as usize;
         let e = tile_offs[local + 1] as usize;
         output.extend_from_slice(&tile_data[s..e]);
@@ -295,7 +211,7 @@ pub(super) fn compact_masked_tile(
     })
 }
 
-pub(super) fn decode_indices_framed(
+pub(in crate::page) fn decode_indices_framed(
     fp: FramedPage<'_>,
     row_ids: &[u32],
     base_len: usize,
@@ -316,32 +232,15 @@ pub(super) fn decode_indices_framed(
         "row_offsets must contain initial 0 sentinel"
     );
     let offsets_start = row_offsets.len() - 1;
-    let total_bytes =
+    let (total_bytes, _) =
         precompute_gather_offsets(fp.validity(), lens, row_ids, base_len, row_offsets)?;
-    if total_bytes == 0 {
-        if base_len == 0 {
-            output.clear();
-        }
-        return Ok(());
-    }
-    let plens = fp.delta16_prefix_lens()?;
-    let res = with_slop_vec(output, base_len, total_bytes, |buf| {
-        decode_framed_targets(
-            fp,
-            lens,
-            plens,
-            RowTargets::Gather {
-                row_ids,
-                offsets: &row_offsets[offsets_start..],
-                output: buf,
-            },
-        )
-    });
-    if let Err(err) = res {
-        output.truncate(base_len);
-        return Err(err);
-    }
-    Ok(())
+    decode_framed_gather_into(
+        fp,
+        lens,
+        (row_ids, &row_offsets[offsets_start..]),
+        (base_len, total_bytes),
+        output,
+    )
 }
 
 #[inline]

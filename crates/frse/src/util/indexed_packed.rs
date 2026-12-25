@@ -5,22 +5,19 @@
 //! - `count > 0`: 1-byte mode tag:
 //!   - `mode = 0` (`Constant`): `[0, val_le_bytes[0..4]]` (5 bytes total). Every element equals
 //!     `val`, `offset_at(r) = r * val`, `total_sum = count * val`.
-//!   - `mode = 1` (`SingleGroup`, `1 <= count <= 64`): `[1]` + 1 canonical FoR group.
-//!   - `mode = 2` (`Indexed`, `count > 64`): `[2]` + `G = ceil(count / 64)` directory entries of
+//!   - `mode = 1` (`Indexed`): `[1]` + `G = ceil(count / 64)` directory entries of
 //!     `(wire_byte_offset: u32 LE, cumulative_sum: u32 LE)` (8 B/group) + `G` consecutive
 //!     canonical FoR groups.
 
 use crate::errors::FrseError;
-use crate::util::narrow;
 use crate::util::wire::{
     PACKED_GROUP_SIZE, PackedLens, PackedValues, WireReader, parse_group, read_group_lane,
-    unpack_group_checked, write_constant_packed_group, write_packed_group,
-    write_packed_group_and_sum,
+    unpack_group_checked, write_constant_packed_group, write_packed_group_and_sum,
 };
+use crate::util::{low_u32, narrow};
 
 const MODE_CONSTANT: u8 = 0;
-const MODE_SINGLE_GROUP: u8 = 1;
-const MODE_INDEXED: u8 = 2;
+const MODE_INDEXED: u8 = 1;
 
 const DIR_ENTRY_BYTES: usize = 8;
 
@@ -47,34 +44,17 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
     }
     let group_count = count.div_ceil(PACKED_GROUP_SIZE);
     let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-    let first_end = count.min(PACKED_GROUP_SIZE);
-    let first_group = values.group(0..first_end, &mut group_buf);
-    let first = first_group[0];
-    if count <= PACKED_GROUP_SIZE {
-        if first_group.iter().all(|&v| v == first) {
-            write_indexed_packed_u32_constant(first, count, out);
-        } else {
-            out.push(MODE_SINGLE_GROUP);
-            write_packed_group(first_group, out);
-        }
-        return;
-    }
-    let mut first_diff_group: Option<usize> = first_group.iter().any(|&v| v != first).then_some(0);
-    if first_diff_group.is_none() {
-        for g in 1..group_count {
-            let start = g * PACKED_GROUP_SIZE;
-            let end = (start + PACKED_GROUP_SIZE).min(count);
-            if values
-                .group(start..end, &mut group_buf)
-                .iter()
-                .any(|&v| v != first)
-            {
-                first_diff_group = Some(g);
-                break;
-            }
-        }
-    }
-    let Some(diff_g) = first_diff_group else {
+    let first = values.group(0..1, &mut group_buf)[0];
+    let Some(diff_g) = (0..group_count).find(|&g| {
+        let start = g * PACKED_GROUP_SIZE;
+        values
+            .group(
+                start..(start + PACKED_GROUP_SIZE).min(count),
+                &mut group_buf,
+            )
+            .iter()
+            .any(|&v| v != first)
+    }) else {
         write_indexed_packed_u32_constant(first, count, out);
         return;
     };
@@ -84,26 +64,23 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
     let payload_start = out.len();
     let mut cumulative_sum = 0u32;
     let const_group_sum = u64::from(first) * (PACKED_GROUP_SIZE as u64);
-    for group_index in 0..diff_g {
+    for group_index in 0..group_count {
         let wire_offset = u32::try_from(out.len() - payload_start)
             .expect("indexed packed u32 payload fits in u32");
         let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
         out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
         out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        write_constant_packed_group(first, out);
-        cumulative_sum = u32::try_from(u64::from(cumulative_sum) + const_group_sum)
-            .expect("indexed packed u32 cumulative sum fits in u32");
-    }
-    for group_index in diff_g..group_count {
-        let start = group_index * PACKED_GROUP_SIZE;
-        let end = (start + PACKED_GROUP_SIZE).min(count);
-        let wire_offset = u32::try_from(out.len() - payload_start)
-            .expect("indexed packed u32 payload fits in u32");
-        let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
-        out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
-        out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        let group = values.group(start..end, &mut group_buf);
-        let group_sum = write_packed_group_and_sum(group, out);
+        let group_sum = if group_index < diff_g {
+            write_constant_packed_group(first, out);
+            const_group_sum
+        } else {
+            let start = group_index * PACKED_GROUP_SIZE;
+            let group = values.group(
+                start..(start + PACKED_GROUP_SIZE).min(count),
+                &mut group_buf,
+            );
+            write_packed_group_and_sum(group, out)
+        };
         cumulative_sum = u32::try_from(u64::from(cumulative_sum) + group_sum)
             .expect("indexed packed u32 cumulative sum fits in u32");
     }
@@ -139,7 +116,6 @@ pub(crate) enum GroupRangeMatch {
 enum IndexedMode<'a> {
     Empty,
     Constant(u32),
-    SingleGroup(&'a [u8]),
     Indexed { dir: &'a [u8], payload: &'a [u8] },
 }
 
@@ -174,9 +150,21 @@ impl<'a> IndexedPackedU32<'a> {
             });
         };
         let mode = match tag {
-            MODE_CONSTANT => open_constant_mode(bytes)?,
-            MODE_SINGLE_GROUP => open_single_group_mode(bytes, count)?,
-            MODE_INDEXED => open_indexed_mode(bytes, count)?,
+            MODE_CONSTANT => {
+                let mut r = WireReader::new(&bytes[1..]);
+                let val = r.read_u32_le()?;
+                r.finish()?;
+                IndexedMode::Constant(val)
+            }
+            MODE_INDEXED => {
+                let mut r = WireReader::new(&bytes[1..]);
+                let dir =
+                    r.read_bytes((count as usize).div_ceil(PACKED_GROUP_SIZE) * DIR_ENTRY_BYTES)?;
+                IndexedMode::Indexed {
+                    dir,
+                    payload: r.read_rest(),
+                }
+            }
             other => {
                 return Err(FrseError::InvalidTag {
                     field: "IndexedPackedU32",
@@ -189,9 +177,6 @@ impl<'a> IndexedPackedU32<'a> {
 
     /// Validate an untrusted [`IndexedPackedU32`] section in `O(wire_bytes)` with zero heap
     /// allocations, returning `(view, total_sum)`.
-    ///
-    /// Checks monotonic `wire_byte_offset`, exact `cumulative_sum`, no `u32` sum overflow,
-    /// `total_sum <= max_sum`, canonical FoR groups, and exact trailing consumption.
     pub(crate) fn validate(
         bytes: &'a [u8],
         count: u32,
@@ -211,30 +196,6 @@ impl<'a> IndexedPackedU32<'a> {
                     });
                 }
                 Ok((view, sum))
-            }
-            IndexedMode::SingleGroup(raw) => {
-                let mut reader = WireReader::new(raw);
-                let group = parse_group(&mut reader, count as usize, 1)?;
-                reader.finish()?;
-                if group.bit_width == 0 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "non-canonical indexed packed u32: constant array must use constant mode",
-                    });
-                }
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                unpack_group_checked::<true>(group, count as usize, &mut buf)?;
-                let mut total = 0u32;
-                for &v in &buf[..count as usize] {
-                    total = total.checked_add(v).ok_or(FrseError::CorruptBlock {
-                        detail: "indexed packed u32 sum overflow",
-                    })?;
-                }
-                if total > max_sum {
-                    return Err(FrseError::LimitExceeded {
-                        detail: "indexed packed u32 sum exceeds limit",
-                    });
-                }
-                Ok((view, total))
             }
             IndexedMode::Indexed { dir, payload } => {
                 let total = validate_indexed_groups(dir, payload, count as usize, max_sum)?;
@@ -287,7 +248,6 @@ impl<'a> IndexedPackedU32<'a> {
         match self.mode {
             IndexedMode::Empty => 0,
             IndexedMode::Constant(val) => narrow::<u32, _>(group_index * PACKED_GROUP_SIZE) * val,
-            IndexedMode::SingleGroup(_) => 0,
             IndexedMode::Indexed { dir, .. } => read_dir_entry(dir, group_index).1,
         }
     }
@@ -312,13 +272,13 @@ impl<'a> IndexedPackedU32<'a> {
                 out[..group_len].fill(val);
                 group_len
             }
-            IndexedMode::SingleGroup(raw) => {
-                unpack_single_group_trusted(raw, group_len, out);
-                group_len
-            }
             IndexedMode::Indexed { dir, payload } => {
                 let wire_offset = read_dir_entry(dir, group_index).0 as usize;
-                unpack_single_group_trusted(&payload[wire_offset..], group_len, out);
+                let mut reader = WireReader::new(&payload[wire_offset..]);
+                let group = parse_group(&mut reader, group_len)
+                    .expect("trusted or validated IndexedPackedU32 group header");
+                unpack_group_checked::<false>(group, group_len, out)
+                    .expect("trusted or validated IndexedPackedU32 group payload");
                 group_len
             }
         }
@@ -326,9 +286,6 @@ impl<'a> IndexedPackedU32<'a> {
 
     /// Check group `group_index`'s FoR `[value_min, value_max]` bounds against `[min, max_incl]`
     /// and unpack into `out[..group_len]` only when needed.
-    ///
-    /// When `unpack_if_all` is `false` (e.g. length-only filters), groups whose entire FoR range
-    /// falls inside `[min, max_incl]` skip delta unpacking completely.
     #[inline]
     pub(crate) fn unpack_group_for_range(
         &self,
@@ -347,23 +304,8 @@ impl<'a> IndexedPackedU32<'a> {
         match self.mode {
             IndexedMode::Empty => GroupRangeMatch::None,
             IndexedMode::Constant(val) => {
-                if val >= min && val <= max_incl {
-                    if unpack_if_all {
-                        out[..group_len].fill(val);
-                    }
-                    GroupRangeMatch::AllConst(val)
-                } else {
-                    GroupRangeMatch::None
-                }
+                match_const_group(val, min, max_incl, unpack_if_all, &mut out[..group_len])
             }
-            IndexedMode::SingleGroup(raw) => unpack_single_group_for_range_trusted(
-                raw,
-                group_len,
-                min,
-                max_incl,
-                unpack_if_all,
-                out,
-            ),
             IndexedMode::Indexed { dir, payload } => {
                 let wire_offset = read_dir_entry(dir, group_index).0 as usize;
                 unpack_single_group_for_range_trusted(
@@ -387,23 +329,27 @@ impl<'a> IndexedPackedU32<'a> {
         match self.mode {
             IndexedMode::Empty => unreachable!("index < 0 is impossible"),
             IndexedMode::Constant(val) => val,
-            IndexedMode::SingleGroup(raw) => {
-                let mut reader = WireReader::new(raw);
-                let group = parse_group(&mut reader, self.count as usize, 1)
-                    .expect("trusted or validated IndexedPackedU32 group header");
-                read_group_lane(group, index)
-            }
             IndexedMode::Indexed { dir, payload } => {
                 let group_index = index / PACKED_GROUP_SIZE;
                 let group_start = group_index * PACKED_GROUP_SIZE;
                 let group_len = (self.count as usize - group_start).min(PACKED_GROUP_SIZE);
                 let wire_offset = read_dir_entry(dir, group_index).0 as usize;
                 let mut reader = WireReader::new(&payload[wire_offset..]);
-                let group = parse_group(&mut reader, group_len, 1)
+                let group = parse_group(&mut reader, group_len)
                     .expect("trusted or validated IndexedPackedU32 group header");
                 read_group_lane(group, index & (PACKED_GROUP_SIZE - 1))
             }
         }
+    }
+
+    /// Unpack `group_index`, returning `(group_cum + sum(buf[..lanes]), buf[lanes])`.
+    #[inline]
+    fn group_prefix_sum(&self, group_index: usize, lanes: usize) -> (u32, u32) {
+        let mut buf = [0u32; PACKED_GROUP_SIZE];
+        let glen = self.unpack_group(group_index, &mut buf);
+        let take = lanes.min(glen);
+        let sum = self.group_cum(group_index) + buf[..take].iter().copied().sum::<u32>();
+        (sum, if lanes < glen { buf[lanes] } else { 0 })
     }
 
     /// Return the cumulative sum of all elements strictly before `index` (`index <= self.len()`).
@@ -414,23 +360,20 @@ impl<'a> IndexedPackedU32<'a> {
         if index == 0 {
             return 0;
         }
-        if index == self.count as usize {
-            return self.total_sum();
-        }
         match self.mode {
             IndexedMode::Empty => 0,
             IndexedMode::Constant(val) => narrow::<u32, _>(index) * val,
-            IndexedMode::SingleGroup(_) | IndexedMode::Indexed { .. } => {
-                let group_index = index / PACKED_GROUP_SIZE;
-                let lane = index % PACKED_GROUP_SIZE;
-                let base = self.group_cum(group_index);
+            IndexedMode::Indexed { .. } if index == self.count as usize => {
+                self.group_prefix_sum(self.group_count() - 1, PACKED_GROUP_SIZE)
+                    .0
+            }
+            IndexedMode::Indexed { .. } => {
+                let (g, lane) = (index / PACKED_GROUP_SIZE, index % PACKED_GROUP_SIZE);
                 if lane == 0 {
-                    return base;
+                    self.group_cum(g)
+                } else {
+                    self.group_prefix_sum(g, lane).0
                 }
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                self.unpack_group(group_index, &mut buf);
-                let partial: u32 = buf[..lane].iter().copied().sum();
-                base + partial
             }
         }
     }
@@ -444,113 +387,44 @@ impl<'a> IndexedPackedU32<'a> {
         match self.mode {
             IndexedMode::Empty => unreachable!("index < 0 is impossible"),
             IndexedMode::Constant(val) => (narrow::<u32, _>(index) * val, val),
-            IndexedMode::SingleGroup(_) | IndexedMode::Indexed { .. } => {
-                let group_index = index / PACKED_GROUP_SIZE;
-                let lane = index % PACKED_GROUP_SIZE;
-                let base = self.group_cum(group_index);
+            IndexedMode::Indexed { .. } => {
+                let (g, lane) = (index / PACKED_GROUP_SIZE, index % PACKED_GROUP_SIZE);
                 if lane == 0 {
-                    return (base, self.value_at(index));
+                    (self.group_cum(g), self.value_at(index))
+                } else {
+                    self.group_prefix_sum(g, lane)
                 }
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                self.unpack_group(group_index, &mut buf);
-                let partial: u32 = buf[..lane].iter().copied().sum();
-                (base + partial, buf[lane])
             }
         }
     }
-
-    /// Return the exact sum of all elements in `O(1)` time (unpacking at most the final group).
-    #[inline]
-    #[must_use]
-    fn total_sum(&self) -> u32 {
-        match self.mode {
-            IndexedMode::Empty => 0,
-            IndexedMode::Constant(val) => self.count * val,
-            IndexedMode::SingleGroup(_) | IndexedMode::Indexed { .. } => {
-                let last_group = self.group_count() - 1;
-                let base = self.group_cum(last_group);
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                let len = self.unpack_group(last_group, &mut buf);
-                let tail: u32 = buf[..len].iter().copied().sum();
-                base + tail
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn open_constant_mode<'a>(bytes: &'a [u8]) -> Result<IndexedMode<'a>, FrseError> {
-    if bytes.len() < 5 {
-        return Err(FrseError::Truncated {
-            expected: 5,
-            actual: bytes.len() as u64,
-        });
-    }
-    if bytes.len() > 5 {
-        return Err(FrseError::TrailingBytes {
-            remaining: (bytes.len() - 5) as u64,
-        });
-    }
-    Ok(IndexedMode::Constant(u32::from_le_bytes([
-        bytes[1], bytes[2], bytes[3], bytes[4],
-    ])))
-}
-
-#[inline(always)]
-fn open_single_group_mode<'a>(bytes: &'a [u8], count: u32) -> Result<IndexedMode<'a>, FrseError> {
-    if (count as usize) > PACKED_GROUP_SIZE {
-        return Err(FrseError::CorruptBlock {
-            detail: "indexed packed u32 single-group mode exceeds 64 elements",
-        });
-    }
-    if bytes.len() < 2 {
-        return Err(FrseError::Truncated {
-            expected: 2,
-            actual: bytes.len() as u64,
-        });
-    }
-    Ok(IndexedMode::SingleGroup(&bytes[1..]))
-}
-
-#[inline(always)]
-fn open_indexed_mode<'a>(bytes: &'a [u8], count: u32) -> Result<IndexedMode<'a>, FrseError> {
-    if (count as usize) <= PACKED_GROUP_SIZE {
-        return Err(FrseError::CorruptBlock {
-            detail: "indexed packed u32 indexed mode requires more than 64 elements",
-        });
-    }
-    let groups = (count as usize).div_ceil(PACKED_GROUP_SIZE);
-    let payload_start = 1 + groups * DIR_ENTRY_BYTES;
-    if bytes.len() < payload_start {
-        return Err(FrseError::Truncated {
-            expected: payload_start as u64,
-            actual: bytes.len() as u64,
-        });
-    }
-    Ok(IndexedMode::Indexed {
-        dir: &bytes[1..payload_start],
-        payload: &bytes[payload_start..],
-    })
 }
 
 #[inline(always)]
 fn read_dir_entry(dir: &[u8], group_index: usize) -> (u32, u32) {
-    let off = group_index * DIR_ENTRY_BYTES;
-    let entry = *dir[off..]
-        .first_chunk::<DIR_ENTRY_BYTES>()
-        .expect("validated group_index is within directory bounds");
-    let wire_offset = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-    let cumulative_sum = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-    (wire_offset, cumulative_sum)
+    let w = u64::from_le_bytes(
+        *dir[group_index * DIR_ENTRY_BYTES..]
+            .first_chunk::<DIR_ENTRY_BYTES>()
+            .expect("validated group_index is within directory bounds"),
+    );
+    (low_u32(w), low_u32(w >> 32))
 }
 
-#[inline]
-fn unpack_single_group_trusted(raw: &[u8], group_len: usize, out: &mut [u32; PACKED_GROUP_SIZE]) {
-    let mut reader = WireReader::new(raw);
-    let group = parse_group(&mut reader, group_len, 1)
-        .expect("trusted or validated IndexedPackedU32 group header");
-    unpack_group_checked::<false>(group, group_len, out)
-        .expect("trusted or validated IndexedPackedU32 group payload");
+#[inline(always)]
+fn match_const_group(
+    val: u32,
+    min: u32,
+    max_incl: u32,
+    unpack_if_all: bool,
+    out: &mut [u32],
+) -> GroupRangeMatch {
+    if val >= min && val <= max_incl {
+        if unpack_if_all {
+            out.fill(val);
+        }
+        GroupRangeMatch::AllConst(val)
+    } else {
+        GroupRangeMatch::None
+    }
 }
 
 #[inline]
@@ -563,40 +437,28 @@ fn unpack_single_group_for_range_trusted(
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> GroupRangeMatch {
     let mut reader = WireReader::new(raw);
-    let group = parse_group(&mut reader, group_len, 1)
+    let group = parse_group(&mut reader, group_len)
         .expect("trusted or validated IndexedPackedU32 group header");
     let min_val = group.value_min;
     if group.bit_width == 0 {
-        return if min_val >= min && min_val <= max_incl {
-            if unpack_if_all {
-                out[..group_len].fill(min_val);
-            }
-            GroupRangeMatch::AllConst(min_val)
-        } else {
-            GroupRangeMatch::None
-        };
+        return match_const_group(min_val, min, max_incl, unpack_if_all, &mut out[..group_len]);
     }
-    let max_delta = if group.bit_width == 32 {
-        u32::MAX
-    } else {
-        (1u32 << group.bit_width) - 1
-    };
     // Every unpacked u32 value is bounded above by `u32::MAX`, so saturating at `u32::MAX` is an
     // exact sound upper bound on all elements in this FoR group.
-    let max_val = min_val.saturating_add(max_delta);
+    let max_val = min_val.saturating_add(u32::MAX >> (u32::BITS - u32::from(group.bit_width)));
     if min_val > max_incl || max_val < min {
         return GroupRangeMatch::None;
     }
-    if min_val >= min && max_val <= max_incl {
-        if unpack_if_all {
-            unpack_group_checked::<false>(group, group_len, out)
-                .expect("trusted or validated IndexedPackedU32 group payload");
-        }
-        return GroupRangeMatch::All;
+    let all = min_val >= min && max_val <= max_incl;
+    if !all || unpack_if_all {
+        unpack_group_checked::<false>(group, group_len, out)
+            .expect("trusted or validated IndexedPackedU32 group payload");
     }
-    unpack_group_checked::<false>(group, group_len, out)
-        .expect("trusted or validated IndexedPackedU32 group payload");
-    GroupRangeMatch::Partial
+    if all {
+        GroupRangeMatch::All
+    } else {
+        GroupRangeMatch::Partial
+    }
 }
 
 fn validate_indexed_groups(
@@ -613,30 +475,19 @@ fn validate_indexed_groups(
     let mut all_equal = true;
     for group_index in 0..groups {
         let (wire_offset, dir_cum) = read_dir_entry(dir, group_index);
-        if wire_offset as usize != reader.position() {
-            return Err(FrseError::CorruptBlock {
-                detail: "indexed packed u32 directory wire offset mismatch",
-            });
-        }
-        if dir_cum != running_sum {
-            return Err(FrseError::CorruptBlock {
-                detail: "indexed packed u32 directory cumulative sum mismatch",
-            });
-        }
+        FrseError::ensure_corrupt(
+            wire_offset as usize == reader.position(),
+            "indexed packed u32 directory wire offset mismatch",
+        )?;
+        FrseError::ensure_corrupt(
+            dir_cum == running_sum,
+            "indexed packed u32 directory cumulative sum mismatch",
+        )?;
         let group_start = group_index * PACKED_GROUP_SIZE;
         let group_len = (count - group_start).min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut reader, group_len, 1)?;
-        if all_equal {
-            if group.bit_width != 0 {
-                all_equal = false;
-            } else if let Some(expected) = first_const {
-                if group.value_min != expected {
-                    all_equal = false;
-                }
-            } else {
-                first_const = Some(group.value_min);
-            }
-        }
+        let group = parse_group(&mut reader, group_len)?;
+        all_equal &=
+            group.bit_width == 0 && *first_const.get_or_insert(group.value_min) == group.value_min;
         unpack_group_checked::<true>(group, group_len, &mut buf)?;
         let group_sum: u64 = buf[..group_len].iter().map(|&v| u64::from(v)).sum();
         running_sum = u32::try_from(u64::from(running_sum) + group_sum).map_err(|_| {
@@ -651,11 +502,10 @@ fn validate_indexed_groups(
         }
     }
     reader.finish()?;
-    if all_equal {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-canonical indexed packed u32: constant array must use constant mode",
-        });
-    }
+    FrseError::ensure_corrupt(
+        !all_equal,
+        "non-canonical indexed packed u32: constant array must use constant mode",
+    )?;
     Ok(running_sum)
 }
 
@@ -679,7 +529,7 @@ mod tests {
             assert_eq!(view.len(), count);
             assert_eq!(view.is_empty(), values.is_empty());
             assert_eq!(view.group_count(), values.len().div_ceil(PACKED_GROUP_SIZE));
-            assert_eq!(view.total_sum(), expected_sum);
+            assert_eq!(view.offset_at(values.len()), expected_sum);
 
             let mut running = 0u32;
             for (idx, &expected) in values.iter().enumerate() {
@@ -792,12 +642,8 @@ mod tests {
             })
         ));
         assert!(matches!(
-            IndexedPackedU32::open_trusted(&[MODE_SINGLE_GROUP, 0], 65),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-        assert!(matches!(
-            IndexedPackedU32::open_trusted(&[MODE_INDEXED, 0, 0, 0, 0, 0, 0, 0, 0], 64),
-            Err(FrseError::CorruptBlock { .. })
+            IndexedPackedU32::open_trusted(&[MODE_INDEXED, 0, 0], 64),
+            Err(FrseError::Truncated { .. })
         ));
     }
 
@@ -834,9 +680,12 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_rejects_constant_arrays_encoded_as_single_group_or_indexed() {
-        // MODE_SINGLE_GROUP carrying a constant group (bit_width == 0, min == 7) for 4 elements.
-        let non_canon_single = [MODE_SINGLE_GROUP, 0x40, 7];
+    fn untrusted_rejects_constant_arrays_encoded_as_indexed() {
+        // Single-group MODE_INDEXED carrying a constant group (bit_width == 0, min == 7) for 4 elements.
+        let mut non_canon_single = vec![MODE_INDEXED];
+        non_canon_single.extend_from_slice(&0u32.to_le_bytes());
+        non_canon_single.extend_from_slice(&0u32.to_le_bytes());
+        non_canon_single.extend_from_slice(&[0x40, 7]);
         assert!(matches!(
             IndexedPackedU32::validate(&non_canon_single, 4, u32::MAX),
             Err(FrseError::CorruptBlock {

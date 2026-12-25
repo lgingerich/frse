@@ -12,8 +12,8 @@ const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
 
 // Normative FRSE v1 section directory slot indices (see `docs/WIRE_FORMAT.md`).
 const SLOT_DICT_PAGE: u8 = 1;
-const SLOT_SYMBOL_TABLE: u8 = 1;
-const SLOT_RESIDUALS: u8 = 7;
+const SLOT_SYMBOL_TABLE: u8 = 4;
+const SLOT_RESIDUALS: u8 = 5;
 
 fn wire_flags(wire: &[u8]) -> u16 {
     u16::from_le_bytes([wire[6], wire[7]])
@@ -2317,9 +2317,9 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
         assert_eq!(buf.as_page().residual_mode(), ResidualMode::Symbol);
         let sym_wire = symbol_table_wire(buf.as_bytes());
         // SymbolTable wire header: u16 body_count, u8 width_tag (bit 7 = HAS_LONG_PREFIXES,
-        // bit 6 = SHARED_POOL_FLAG, bits 0..6 = width), followed by u16 prefix_count when bit 7 is set.
+        // bits 0..7 = width), followed by u16 prefix_count when bit 7 is set.
         let width_tag = sym_wire[2];
-        assert_eq!(width_tag & 0x3F, want_width_tag);
+        assert_eq!(width_tag & 0x7F, want_width_tag);
         assert_ne!(width_tag & 0x80, 0, "expected LongPrefix tier");
         let prefix_count = u16::from_le_bytes([sym_wire[3], sym_wire[4]]);
         assert!(prefix_count >= 2);

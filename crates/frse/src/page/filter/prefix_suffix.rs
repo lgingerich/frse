@@ -1,17 +1,11 @@
-use std::ops::Range;
-
-use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
-    FramedScan, LenRange, PageScan, ascii_ci_word4, ascii_ci_word8, bytes_eq,
-    has_prefix_needle_overlap, read_sym_tok, should_build_symbol_verdicts, with_query_scratch,
+    FramedScan, LenRange, PageScan, bytes_eq, has_prefix_needle_overlap, resolve_undecided_lanes,
+    with_query_scratch,
 };
-use crate::codecs::Verdict;
-use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
-use crate::page::repr::{PageKind, SymbolPayloadView};
-use crate::util::bytes::next_prefix_upper_bound;
-use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::page::repr::PageKind;
+use crate::util::bytes::{fast_slice_eq, next_prefix_upper_bound, slices_eq_case};
 
 // ================================================================================================
 // Prefix / Suffix (`starts_with`, `ends_with`)
@@ -19,13 +13,7 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 
 impl PageScan<'_> {
     pub(super) fn starts_with(self, prefix: &[u8], out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if !self.prepare_output(out) {
-            return Ok(());
-        }
-        if prefix.is_empty() {
-            return self.all_active_valid(out);
-        }
-        if self.page.is_ascii() && !prefix.is_ascii() {
+        if !self.prepare_byte_query(prefix, out)? {
             return Ok(());
         }
         match self.page.kind() {
@@ -51,25 +39,23 @@ impl PageScan<'_> {
             }
             PageKind::Constant(cp) => {
                 let val = cp.value();
-                let matched = val.len() >= prefix.len()
-                    && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case);
-                self.fill_if(matched, out)
+                self.fill_if(
+                    val.len() >= prefix.len()
+                        && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case),
+                    out,
+                )
             }
-            PageKind::Framed(fp) => {
-                self.framed(fp)
-                    .filter_starts_with(prefix, self.ignore_ascii_case, out)
-            }
+            PageKind::Framed(fp) if self.ignore_ascii_case => self
+                .framed(fp)
+                .filter_eq_or_starts_with::<true, true>(prefix, out),
+            PageKind::Framed(fp) => self
+                .framed(fp)
+                .filter_eq_or_starts_with::<true, false>(prefix, out),
         }
     }
 
     pub(super) fn ends_with(self, suffix: &[u8], out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if !self.prepare_output(out) {
-            return Ok(());
-        }
-        if suffix.is_empty() {
-            return self.all_active_valid(out);
-        }
-        if self.page.is_ascii() && !suffix.is_ascii() {
+        if !self.prepare_byte_query(suffix, out)? {
             return Ok(());
         }
         match self.page.kind() {
@@ -78,250 +64,93 @@ impl PageScan<'_> {
             }
             PageKind::Constant(cp) => {
                 let val = cp.value();
-                let matched = val.len() >= suffix.len()
-                    && bytes_eq(
-                        &val[val.len() - suffix.len()..],
-                        suffix,
-                        self.ignore_ascii_case,
-                    );
-                self.fill_if(matched, out)
+                self.fill_if(
+                    val.len() >= suffix.len()
+                        && bytes_eq(
+                            &val[val.len() - suffix.len()..],
+                            suffix,
+                            self.ignore_ascii_case,
+                        ),
+                    out,
+                )
             }
-            PageKind::Framed(fp) => {
-                self.framed(fp)
-                    .filter_ends_with(suffix, self.ignore_ascii_case, out)
+            PageKind::Framed(fp) if self.ignore_ascii_case => {
+                self.framed(fp).filter_ends_with::<true>(suffix, out)
             }
+            PageKind::Framed(fp) => self.framed(fp).filter_ends_with::<false>(suffix, out),
         }
-    }
-}
-
-/// Branchless first/last-token verdict scan for `Direct + Symbol` `starts_with` and non-straddling
-/// `ends_with`: hoists `SymbolWidth::U8` vs `U12`, avoids `ROW_LENS` unpacking, and evaluates
-/// full-active groups in a straight `0..64` loop.
-#[inline(always)]
-fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
-    scan: FramedScan<'_>,
-    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
-    out: &mut [u64],
-    mut classify: impl FnMut(usize) -> Verdict,
-    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) {
-    let stream = sym_view.stream;
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let mut active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let (mut bits, mut undecided) = (0u64, 0u64);
-        let mut eval_lane = |lane: usize| {
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            if s < e {
-                let idx = if PROBE_LAST { e - 1 } else { s };
-                let (acc, und) =
-                    classify(read_sym_tok::<IS_U8>(stream, idx)).accept_undecided_bits();
-                bits |= acc << lane;
-                undecided |= und << lane;
-            }
-        };
-        if active == u64::MAX {
-            for lane in 0..PACKED_GROUP_SIZE {
-                eval_lane(lane);
-            }
-        } else {
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                eval_lane(lane);
-            }
-        }
-        while undecided != 0 {
-            let lane = undecided.trailing_zeros() as usize;
-            undecided &= undecided - 1;
-            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-            if check_undecided(table, stream, toks) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits;
     }
 }
 
 fn cp_can_straddle_suffix(cp: &[u8], suffix: &[u8], ignore_ascii_case: bool) -> bool {
-    if cp.is_empty() {
-        return false;
-    }
-    (cp.len() >= suffix.len()
-        && bytes_eq(&cp[cp.len() - suffix.len()..], suffix, ignore_ascii_case))
-        || has_prefix_needle_overlap(cp, suffix, ignore_ascii_case)
+    !cp.is_empty()
+        && ((cp.len() >= suffix.len()
+            && bytes_eq(&cp[cp.len() - suffix.len()..], suffix, ignore_ascii_case))
+            || has_prefix_needle_overlap(cp, suffix, ignore_ascii_case))
 }
 
 impl FramedScan<'_> {
-    fn scan_direct_symbol_affix<const PROBE_LAST: bool>(
+    pub(super) fn filter_eq_or_prefix_direct_residual<
+        const IS_PREFIX: bool,
+        const IGNORE_ASCII_CASE: bool,
+    >(
         self,
-        out: &mut [u64],
-        build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
-        mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-    ) -> Result<(), FrseError> {
-        let ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } = self.fp.layout.residuals
-        else {
-            unreachable!("scan_direct_symbol_affix requires ResidualLayout::Symbol");
-        };
-        let sym_view = self.fp.symbol_view(payload)?;
-        let max_active = self.max_active_rows();
-        self.fp.with_symbol_table(symbol_table, |table| {
-            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
-                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                for (g, out_word) in self.groups(out) {
-                    let mut active = self.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                    let mut bits = 0u64;
-                    while active != 0 {
-                        let lane = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let s = tok_offsets[lane];
-                        let e = tok_offsets[lane + 1];
-                        if s < e && check_undecided(table, sym_view.stream, s..e) {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                    *out_word = bits;
-                }
-                return;
-            }
-            with_query_scratch(
-                |s| &s.verdicts,
-                |vbuf| {
-                    build_verdicts(table, vbuf);
-                    if vbuf.iter().all(|&v| v == Verdict::Reject) {
-                        return;
-                    }
-                    match table.width() {
-                        SymbolWidth::U8 => scan_symbol_token_verdicts::<true, PROBE_LAST>(
-                            self,
-                            (table, sym_view),
-                            out,
-                            |tok| vbuf[tok],
-                            check_undecided,
-                        ),
-                        SymbolWidth::U12 => scan_symbol_token_verdicts::<false, PROBE_LAST>(
-                            self,
-                            (table, sym_view),
-                            out,
-                            |tok| vbuf[tok],
-                            check_undecided,
-                        ),
-                    }
-                },
-            );
-        });
-        Ok(())
-    }
-
-    fn filter_starts_with_direct_symbol(
-        self,
-        body_prefix: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        if !ignore_ascii_case && self.fp.layout.header.lex_sorted_syms() {
-            let ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } = self.fp.layout.residuals
-            else {
-                unreachable!("filter_starts_with_direct_symbol requires ResidualLayout::Symbol");
-            };
-            let sym_view = self.fp.symbol_view(payload)?;
-            let mut handled = false;
-            self.fp.with_symbol_table(symbol_table, |table| {
-                if table.has_present_bytes() && !table.present_bytes().covers(body_prefix, false) {
-                    handled = true;
-                    return;
-                }
-                let plan = match table.build_lex_prefix_plan(body_prefix) {
-                    crate::codecs::symbol::LexPlan::Empty => {
-                        handled = true;
-                        return;
-                    }
-                    crate::codecs::symbol::LexPlan::Overflowed => return,
-                    crate::codecs::symbol::LexPlan::Ready(plan) => plan,
-                };
-                let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
-                    t.early_exit_starts_with::<false>(s, toks, body_prefix)
-                };
-                let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
-                match table.width() {
-                    SymbolWidth::U8 => scan_symbol_token_verdicts::<true, false>(
-                        self,
-                        (table, sym_view),
-                        out,
-                        classify,
-                        check,
-                    ),
-                    SymbolWidth::U12 => scan_symbol_token_verdicts::<false, false>(
-                        self,
-                        (table, sym_view),
-                        out,
-                        classify,
-                        check,
-                    ),
-                }
-                handled = true;
-            });
-            if handled {
-                return Ok(());
-            }
-        }
-        self.scan_direct_symbol_affix::<false>(
-            out,
-            |t, v| {
-                let _ = if ignore_ascii_case {
-                    t.build_prefix_ignore_ascii_case_verdicts(body_prefix, v)
-                } else {
-                    t.build_prefix_verdicts(body_prefix, v)
-                };
-            },
-            |t, s, toks| {
-                if ignore_ascii_case {
-                    t.early_exit_starts_with::<true>(s, toks, body_prefix)
-                } else {
-                    t.early_exit_starts_with::<false>(s, toks, body_prefix)
-                }
-            },
-        )
-    }
-
-    fn filter_starts_with_direct_residual(
-        self,
-        min_len: u32,
-        body_prefix: &[u8],
-        ignore_ascii_case: bool,
+        len_bound: u32,
+        body_target: &[u8],
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
         match self.fp.layout.residuals {
             ResidualLayout::Symbol { .. } => {
-                self.filter_starts_with_direct_symbol(body_prefix, ignore_ascii_case, out)?;
+                let len_filter = if IS_PREFIX {
+                    None
+                } else {
+                    Some((self.fp.row_lens()?, LenRange::exact(len_bound)))
+                };
+                self.run_symbol_verdict_query::<false, IS_PREFIX, false>(
+                    (
+                        (!IGNORE_ASCII_CASE).then_some(body_target),
+                        len_filter,
+                        true,
+                    ),
+                    out,
+                    |t, v| {
+                        let _ = if IS_PREFIX {
+                            t.build_prefix_verdicts(body_target, IGNORE_ASCII_CASE, v)
+                        } else {
+                            t.build_eq_verdicts(body_target, IGNORE_ASCII_CASE, v)
+                        };
+                    },
+                    |t, s, _, und, _, offs| {
+                        resolve_undecided_lanes(und, offs, |_, toks| {
+                            if IS_PREFIX {
+                                t.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(
+                                    s,
+                                    toks,
+                                    body_target,
+                                )
+                                .1 == body_target.len()
+                            } else {
+                                t.early_exit_eq::<IGNORE_ASCII_CASE>(s, toks, body_target)
+                            }
+                        })
+                    },
+                )?;
             }
-            ResidualLayout::Radix { .. } if ignore_ascii_case => {
-                self.filter_starts_with_direct_radix::<true>(body_prefix, min_len, out)?;
+            ResidualLayout::Radix { .. } if IS_PREFIX => {
+                self.filter_affix_direct_radix::<false, IGNORE_ASCII_CASE>(
+                    body_target,
+                    len_bound,
+                    out,
+                )?;
             }
             ResidualLayout::Radix { .. } => {
-                self.filter_starts_with_direct_radix::<false>(body_prefix, min_len, out)?;
+                self.filter_eq_direct_radix::<IGNORE_ASCII_CASE>(len_bound, body_target, out)?;
             }
             ResidualLayout::RowLz { payload } => {
-                self.filter_prefix_or_eq_direct_row_lz::<false>(
+                self.filter_prefix_or_eq_direct_row_lz::<IS_PREFIX, IGNORE_ASCII_CASE>(
                     payload,
-                    min_len,
-                    body_prefix,
-                    ignore_ascii_case,
+                    len_bound,
+                    body_target,
                     out,
                 )?;
             }
@@ -330,130 +159,72 @@ impl FramedScan<'_> {
         Ok(true)
     }
 
-    fn filter_starts_with(
+    pub(super) fn filter_eq_or_starts_with<const IS_PREFIX: bool, const IGNORE_ASCII_CASE: bool>(
         self,
-        prefix: &[u8],
-        ignore_ascii_case: bool,
+        target: &[u8],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let Some(len_range) = LenRange::at_least(prefix.len()) else {
+        let cp = self.fp.const_prefix();
+        if !IS_PREFIX && target.is_empty() {
+            if !cp.is_empty() && !self.fp.layout.header.const_prefix_allows_empty() {
+                return Ok(());
+            }
+            return self.filter_by_len_range::<false>(LenRange::exact(0), out);
+        }
+        let Ok(target_len) = u32::try_from(target.len()) else {
             return Ok(());
+        };
+        let len_range = if IS_PREFIX {
+            LenRange::at_least_u32(target_len)
+        } else {
+            LenRange::exact(target_len)
         };
         if self
             .fp
             .row_lens()?
             .constant_value()
-            .is_some_and(|c| c < len_range.min)
+            .is_some_and(|c| !len_range.matches(c))
         {
             return Ok(());
         }
-        let cp = self.fp.const_prefix();
-        let body_prefix = if cp.is_empty() {
-            prefix
-        } else if prefix.len() <= cp.len() {
-            if bytes_eq(&cp[..prefix.len()], prefix, ignore_ascii_case) {
-                return self.filter_nonempty_active(out);
+        let body_target = if cp.is_empty() {
+            target
+        } else if target.len() <= cp.len() {
+            if IS_PREFIX {
+                if bytes_eq(&cp[..target.len()], target, IGNORE_ASCII_CASE) {
+                    return self.filter_nonempty_active(out);
+                }
+            } else if target.len() == cp.len() && bytes_eq(target, cp, IGNORE_ASCII_CASE) {
+                return self.filter_by_len_range::<false>(LenRange::exact(target_len), out);
             }
             return Ok(());
-        } else if bytes_eq(&prefix[..cp.len()], cp, ignore_ascii_case) {
-            &prefix[cp.len()..]
+        } else if bytes_eq(&target[..cp.len()], cp, IGNORE_ASCII_CASE) {
+            &target[cp.len()..]
         } else {
             return Ok(());
         };
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
-            if delta16_supports_lcp_scan(self.fp.layout.residuals) {
-                return self.dispatch_prefix_delta16(
-                    plens,
-                    len_range,
-                    body_prefix,
-                    ignore_ascii_case,
-                    out,
-                );
+            if self.dispatch_prefix_delta16::<IGNORE_ASCII_CASE>(
+                plens,
+                len_range,
+                body_target,
+                out,
+            )? {
+                return Ok(());
             }
-        } else if self.filter_starts_with_direct_residual(
-            len_range.min,
-            body_prefix,
-            ignore_ascii_case,
+        } else if self.filter_eq_or_prefix_direct_residual::<IS_PREFIX, IGNORE_ASCII_CASE>(
+            target_len,
+            body_target,
             out,
         )? {
             return Ok(());
         }
-        self.filter_affix_fallback::<false>(prefix, ignore_ascii_case, len_range, out)
+        self.filter_affix_fallback::<false, IGNORE_ASCII_CASE>(target, len_range, out)
     }
 
-    fn filter_ends_with_direct_symbol(
+    fn filter_ends_with<const IGNORE_ASCII_CASE: bool>(
         self,
         suffix: &[u8],
-        ignore_ascii_case: bool,
-        min_len: u32,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let cp = self.fp.const_prefix();
-        if !cp_can_straddle_suffix(cp, suffix, ignore_ascii_case) {
-            return self.scan_direct_symbol_affix::<true>(
-                out,
-                |t, v| {
-                    if ignore_ascii_case {
-                        let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
-                    } else {
-                        let _ = t.build_suffix_verdicts(suffix, v);
-                    }
-                },
-                |t, s, toks| {
-                    if ignore_ascii_case {
-                        t.early_exit_ends_with::<true>(s, toks, suffix)
-                    } else {
-                        t.early_exit_ends_with::<false>(s, toks, suffix)
-                    }
-                },
-            );
-        }
-        let cp_plus_suf = cp.len().saturating_add(suffix.len());
-        self.scan_direct_symbol_last_verdicts(
-            out,
-            LenRange {
-                min: min_len,
-                max_incl: u32::MAX,
-            },
-            |t, v| {
-                if ignore_ascii_case {
-                    let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
-                } else {
-                    let _ = t.build_suffix_verdicts(suffix, v);
-                }
-            },
-            |table, stream, rlen, toks| {
-                if (rlen as usize) < cp_plus_suf {
-                    let body_len = rlen as usize - cp.len();
-                    let cp_need = suffix.len() - body_len;
-                    let matched = bytes_eq(
-                        &cp[cp.len() - cp_need..],
-                        &suffix[..cp_need],
-                        ignore_ascii_case,
-                    ) && (body_len == 0
-                        || if ignore_ascii_case {
-                            table.early_exit_eq::<true>(stream, toks, &suffix[cp_need..])
-                        } else {
-                            table.early_exit_eq::<false>(stream, toks, &suffix[cp_need..])
-                        });
-                    return Some(matched);
-                }
-                None
-            },
-            |t, s, _, toks| {
-                if ignore_ascii_case {
-                    t.early_exit_ends_with::<true>(s, toks, suffix)
-                } else {
-                    t.early_exit_ends_with::<false>(s, toks, suffix)
-                }
-            },
-        )
-    }
-
-    fn filter_ends_with(
-        self,
-        suffix: &[u8],
-        ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let Some(len_range) = LenRange::at_least(suffix.len()) else {
@@ -468,296 +239,79 @@ impl FramedScan<'_> {
             return Ok(());
         }
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
-            if let ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } = self.fp.layout.residuals
-            {
-                return if ignore_ascii_case {
-                    self.filter_ends_with_delta16_symbol::<true>(
-                        (symbol_table, payload),
-                        plens,
-                        suffix,
-                        len_range.min,
-                        out,
-                    )
-                } else {
-                    self.filter_ends_with_delta16_symbol::<false>(
-                        (symbol_table, payload),
-                        plens,
-                        suffix,
-                        len_range.min,
-                        out,
-                    )
-                };
+            if matches!(self.fp.layout.residuals, ResidualLayout::Symbol { .. }) {
+                return self.filter_ends_with_delta16_symbol::<IGNORE_ASCII_CASE>(
+                    plens,
+                    suffix,
+                    len_range.min,
+                    out,
+                );
             }
-        } else {
+        } else if !cp_can_straddle_suffix(self.fp.const_prefix(), suffix, IGNORE_ASCII_CASE) {
             match self.fp.layout.residuals {
                 ResidualLayout::Symbol { .. } => {
-                    return self.filter_ends_with_direct_symbol(
-                        suffix,
-                        ignore_ascii_case,
-                        len_range.min,
+                    return self.run_symbol_verdict_query::<true, false, false>(
+                        (None, None, true),
                         out,
+                        |t, v| {
+                            let _ = t.build_suffix_verdicts(suffix, IGNORE_ASCII_CASE, v);
+                        },
+                        |t, s, _, und, _, offs| {
+                            resolve_undecided_lanes(und, offs, |_, toks| {
+                                t.early_exit_ends_with_status::<IGNORE_ASCII_CASE>(s, toks, suffix)
+                                    == crate::codecs::symbol::SuffixMatch::Match
+                            })
+                        },
                     );
                 }
                 ResidualLayout::Radix { .. } => {
-                    return if ignore_ascii_case {
-                        self.filter_ends_with_direct_radix::<true>(suffix, len_range.min, out)
-                    } else {
-                        self.filter_ends_with_direct_radix::<false>(suffix, len_range.min, out)
+                    let Some(min_rlen) = self.fp.cp_len().checked_add(len_range.min) else {
+                        return Ok(());
                     };
+                    return self.filter_affix_direct_radix::<true, IGNORE_ASCII_CASE>(
+                        suffix, min_rlen, out,
+                    );
                 }
                 ResidualLayout::Empty
                 | ResidualLayout::Raw { .. }
                 | ResidualLayout::RowLz { .. } => {}
             }
         }
-        self.filter_affix_fallback::<true>(suffix, ignore_ascii_case, len_range, out)
+        self.filter_affix_fallback::<true, IGNORE_ASCII_CASE>(suffix, len_range, out)
     }
 
-    fn filter_affix_fallback<const IS_SUFFIX: bool>(
+    fn filter_affix_fallback<const IS_SUFFIX: bool, const IGNORE_ASCII_CASE: bool>(
         self,
         affix: &[u8],
-        ignore_ascii_case: bool,
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if ignore_ascii_case {
-            let matcher = CiAffix::new::<IS_SUFFIX>(affix);
-            if !self
-                .try_filter_direct_raw_nocp(len_range, out, |r| matcher.matches::<IS_SUFFIX>(r))?
-            {
-                self.filter_rows(out, len_range, |row| matcher.matches::<IS_SUFFIX>(row))?;
-            }
-        } else {
-            let matcher = ExactAffix::new::<IS_SUFFIX>(affix);
-            if !self
-                .try_filter_direct_raw_nocp(len_range, out, |r| matcher.matches::<IS_SUFFIX>(r))?
-            {
-                self.filter_rows(out, len_range, |row| matcher.matches::<IS_SUFFIX>(row))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Inline zero-`memcmp` prefix/suffix matcher for `filter_rows` (single monomorphization across
-/// all lengths).
-#[derive(Clone, Copy)]
-enum ExactAffix<'a> {
-    Len1(u8),
-    Len2_3(u16, u8, u8),
-    Len4_7(u32, u32, u8),
-    Len8_15(u64, u64, u8),
-    Len16(u128),
-    Long(u128, &'a [u8]),
-}
-
-impl<'a> ExactAffix<'a> {
-    #[inline]
-    fn new<const IS_SUFFIX: bool>(affix: &'a [u8]) -> Self {
-        let len = affix.len();
-        match len {
-            1 => Self::Len1(affix[0]),
-            2..=3 => {
-                let (word, edge) = if IS_SUFFIX {
-                    (
-                        u16::from_ne_bytes(*affix.last_chunk::<2>().expect("len >= 2")),
-                        affix[0],
-                    )
-                } else {
-                    (
-                        u16::from_ne_bytes(*affix.first_chunk::<2>().expect("len >= 2")),
-                        affix[len - 1],
-                    )
-                };
-                Self::Len2_3(word, edge, u8::try_from(len).expect("len in 2..=3 fits u8"))
-            }
-            4..=7 => Self::Len4_7(
-                u32::from_ne_bytes(*affix.first_chunk::<4>().expect("len >= 4")),
-                u32::from_ne_bytes(*affix.last_chunk::<4>().expect("len >= 4")),
-                u8::try_from(len).expect("len in 4..=7 fits u8"),
-            ),
-            8..=15 => Self::Len8_15(
-                u64::from_ne_bytes(*affix.first_chunk::<8>().expect("len >= 8")),
-                u64::from_ne_bytes(*affix.last_chunk::<8>().expect("len >= 8")),
-                u8::try_from(len).expect("len in 8..=15 fits u8"),
-            ),
-            16 => Self::Len16(u128::from_ne_bytes(
-                *affix.first_chunk::<16>().expect("len == 16"),
-            )),
-            _ => {
-                let (chunk, rest) = if IS_SUFFIX {
-                    let (lead, &t) = affix.split_last_chunk::<16>().expect("len > 16");
-                    (t, lead)
-                } else {
-                    let (&h, tail) = affix.split_first_chunk::<16>().expect("len > 16");
-                    (h, tail)
-                };
-                Self::Long(u128::from_ne_bytes(chunk), rest)
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn slice_affix<const IS_SUFFIX: bool>(row: &[u8], len: usize) -> Option<&[u8]> {
-        if IS_SUFFIX {
-            row.len().checked_sub(len).map(|start| &row[start..])
-        } else {
-            row.get(..len)
-        }
-    }
-
-    #[inline(always)]
-    fn matches<const IS_SUFFIX: bool>(self, row: &[u8]) -> bool {
-        match self {
-            Self::Len1(b0) => {
-                let edge = if IS_SUFFIX { row.last() } else { row.first() };
-                edge.copied() == Some(b0)
-            }
-            Self::Len2_3(word, edge, len) => Self::slice_affix::<IS_SUFFIX>(row, usize::from(len))
-                .is_some_and(|s| {
-                    if IS_SUFFIX {
-                        u16::from_ne_bytes(*s.last_chunk::<2>().expect("len >= 2")) == word
-                            && s[0] == edge
+        if affix.len() == 1 {
+            let b = affix[0];
+            return self.filter_rows(out, len_range, |row| {
+                let actual = if IS_SUFFIX { row.last() } else { row.first() };
+                actual.is_some_and(|&a| {
+                    if IGNORE_ASCII_CASE {
+                        a.eq_ignore_ascii_case(&b)
                     } else {
-                        u16::from_ne_bytes(*s.first_chunk::<2>().expect("len >= 2")) == word
-                            && s[s.len() - 1] == edge
-                    }
-                }),
-            Self::Len4_7(h, t, len) => Self::slice_affix::<IS_SUFFIX>(row, usize::from(len))
-                .is_some_and(|s| {
-                    #[expect(
-                        clippy::if_same_then_else,
-                        reason = "short-circuit order differs: suffixes diverge at the trailing chunk first"
-                    )]
-                    if IS_SUFFIX {
-                        u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) == t
-                            && u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) == h
-                    } else {
-                        u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) == h
-                            && u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) == t
-                    }
-                }),
-            Self::Len8_15(h, t, len) => Self::slice_affix::<IS_SUFFIX>(row, usize::from(len))
-                .is_some_and(|s| {
-                    #[expect(
-                        clippy::if_same_then_else,
-                        reason = "short-circuit order differs: suffixes diverge at the trailing chunk first"
-                    )]
-                    if IS_SUFFIX {
-                        u64::from_ne_bytes(*s.last_chunk::<8>().expect("len >= 8")) == t
-                            && u64::from_ne_bytes(*s.first_chunk::<8>().expect("len >= 8")) == h
-                    } else {
-                        u64::from_ne_bytes(*s.first_chunk::<8>().expect("len >= 8")) == h
-                            && u64::from_ne_bytes(*s.last_chunk::<8>().expect("len >= 8")) == t
-                    }
-                }),
-            Self::Len16(target) => {
-                let chunk = if IS_SUFFIX {
-                    row.last_chunk::<16>()
-                } else {
-                    row.first_chunk::<16>()
-                };
-                chunk.is_some_and(|&c| u128::from_ne_bytes(c) == target)
-            }
-            Self::Long(anchor, rest) => {
-                if IS_SUFFIX {
-                    row.split_last_chunk::<16>().is_some_and(|(head, &c)| {
-                        u128::from_ne_bytes(c) == anchor
-                            && head
-                                .len()
-                                .checked_sub(rest.len())
-                                .is_some_and(|s| &head[s..] == rest)
-                    })
-                } else {
-                    row.split_first_chunk::<16>().is_some_and(|(&c, tail)| {
-                        u128::from_ne_bytes(c) == anchor && tail.get(..rest.len()) == Some(rest)
-                    })
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CiAffix<'a> {
-    Short(&'a [u8]),
-    Len4_7(u32, u32, u32, u32, u8),
-    Long(u64, u64, &'a [u8]),
-}
-
-impl<'a> CiAffix<'a> {
-    #[inline]
-    fn new<const IS_SUFFIX: bool>(affix: &'a [u8]) -> Self {
-        if affix.len() >= 8 {
-            let (chunk, rest) = if IS_SUFFIX {
-                let (lead, &tail) = affix.split_last_chunk::<8>().expect("len >= 8");
-                (tail, lead)
-            } else {
-                let (&head, tail) = affix.split_first_chunk::<8>().expect("len >= 8");
-                (head, tail)
-            };
-            let (mask, target) = ascii_ci_word8(chunk);
-            Self::Long(mask, target, rest)
-        } else if let Some(&head) = affix.first_chunk::<4>() {
-            let (hm, ht) = ascii_ci_word4(head);
-            let (tm, tt) = ascii_ci_word4(*affix.last_chunk::<4>().expect("len >= 4"));
-            Self::Len4_7(
-                hm,
-                ht,
-                tm,
-                tt,
-                u8::try_from(affix.len()).expect("len in 4..=7 fits u8"),
-            )
-        } else {
-            Self::Short(affix)
-        }
-    }
-
-    #[inline(always)]
-    fn matches<const IS_SUFFIX: bool>(self, row: &[u8]) -> bool {
-        match self {
-            Self::Short(p) => ExactAffix::slice_affix::<IS_SUFFIX>(row, p.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(p)),
-            Self::Len4_7(hm, ht, tm, tt, len) => {
-                ExactAffix::slice_affix::<IS_SUFFIX>(row, usize::from(len)).is_some_and(|s| {
-                    #[expect(
-                        clippy::if_same_then_else,
-                        reason = "short-circuit order differs: suffixes diverge at the trailing chunk first"
-                    )]
-                    if IS_SUFFIX {
-                        (u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) | tm) == tt
-                            && (u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) | hm)
-                                == ht
-                    } else {
-                        (u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) | hm) == ht
-                            && (u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) | tm)
-                                == tt
+                        a == b
                     }
                 })
-            }
-            Self::Long(mask, target, rest) => {
-                if IS_SUFFIX {
-                    row.split_last_chunk::<8>().is_some_and(|(head, &c)| {
-                        (u64::from_ne_bytes(c) | mask) == target
-                            && (rest.is_empty()
-                                || head
-                                    .len()
-                                    .checked_sub(rest.len())
-                                    .is_some_and(|s| head[s..].eq_ignore_ascii_case(rest)))
-                    })
-                } else {
-                    row.split_first_chunk::<8>().is_some_and(|(&c, tail)| {
-                        (u64::from_ne_bytes(c) | mask) == target
-                            && (rest.is_empty()
-                                || tail
-                                    .get(..rest.len())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(rest)))
-                    })
-                }
-            }
+            });
         }
+        self.filter_rows(out, len_range, |row| {
+            let slice = if IS_SUFFIX {
+                row.len().checked_sub(affix.len()).map(|s| &row[s..])
+            } else {
+                row.get(..affix.len())
+            };
+            slice.is_some_and(|s| {
+                if IGNORE_ASCII_CASE {
+                    slices_eq_case::<true>(s, affix)
+                } else {
+                    fast_slice_eq(s, affix)
+                }
+            })
+        })
     }
 }

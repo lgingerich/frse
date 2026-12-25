@@ -6,12 +6,24 @@
 //! via a `Drop` guard; [`padded_tail_copy`] copies a short wire tail into a zeroed stack array so
 //! tiny pages and final rows stay on SIMD paths instead of falling back to scalar loops.
 
-use fearless_simd::{Simd, prelude::*, u8x16};
+use std::sync::OnceLock;
+
+use fearless_simd::{Level, Simd, prelude::*, u8x16};
+
+use crate::config::DECODE_BUFFER_PADDING;
+
+/// Cached runtime SIMD [`Level`] (single atomic load after first init), avoiding repeated CPU
+/// feature probes when leaf kernels dispatch per tile.
+#[inline(always)]
+pub(crate) fn simd_level() -> Level {
+    static LEVEL: OnceLock<Level> = OnceLock::new();
+    *LEVEL.get_or_init(Level::new)
+}
 
 /// Trailing SIMD tail-padding bytes temporarily appended to `Vec<u8>` decode buffers (`64 B`).
 ///
 /// Checked in `config.rs` not to overflow `usize` when added to `u32::MAX`.
-pub(crate) const SIMD_SLOP: usize = crate::config::DECODE_BUFFER_PADDING as usize;
+pub(crate) const SIMD_SLOP: usize = DECODE_BUFFER_PADDING as usize;
 
 /// Maximum byte length for inline 32B/16B `u8x16` slice copies (`copy_simd_inline`) before
 /// delegating to libc `memcpy`. Covers L1d-hot prefixes, `LongPrefix` entries (`<= 272 B`), and
@@ -19,7 +31,7 @@ pub(crate) const SIMD_SLOP: usize = crate::config::DECODE_BUFFER_PADDING as usiz
 pub(crate) const SIMD_INLINE_COPY_MAX: usize = 512;
 
 /// Inline 32B/16B `u8x16` copy for non-overlapping `src` -> `dst` slices, avoiding libc `memcpy`
-/// call/PLT overhead on short and medium runs (`16..=SIMD_INLINE_COPY_MAX` B).
+/// call/PLT overhead and integer GPR pressure on short and medium runs (`16..=SIMD_INLINE_COPY_MAX`).
 #[inline(always)]
 pub(crate) fn copy_simd_inline<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
     let len = src.len();
@@ -47,7 +59,7 @@ pub(crate) fn copy_simd_inline<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
 }
 
 /// Preloaded `u8x16` SIMD registers for inline `const_prefix` writes (`1..=16 B` or `17..=32 B`),
-/// making the prefix-width state explicit without invalid `(None, Some(_))` combinations.
+/// keeping prefix data in vector registers rather than integer GPRs.
 #[derive(Clone, Copy)]
 pub(crate) enum PreloadedPrefix<S: Simd> {
     /// Empty prefix (`0 B`) or long prefix (`> 32 B`, emitted via `copy_simd_inline` / `memcpy`).
@@ -156,23 +168,11 @@ pub(crate) fn with_slop_vec<R>(
     f(&mut guard.vec[base..])
 }
 
-/// Copy `src[..src.len().min(N)]` into a zero-initialized `[u8; N]` stack buffer.
-///
-/// Keeps tiny zero-copy wire inputs (`< 64 B`) and final page rows on fixed-width SIMD paths
-/// instead of dropping to scalar fallback loops.
-#[inline(always)]
-pub(crate) fn padded_tail_copy<const N: usize>(src: &[u8]) -> [u8; N] {
-    let mut buf = [0u8; N];
-    let take = src.len().min(N);
-    buf[..take].copy_from_slice(&src[..take]);
-    buf
-}
-
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::{SIMD_SLOP, padded_tail_copy, with_slop_vec};
+    use super::{SIMD_SLOP, with_slop_vec};
 
     #[test]
     fn with_slop_vec_provides_slop_and_truncates_exact() {
@@ -224,13 +224,5 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(buf.len(), 12);
         assert_eq!(&buf[..4], b"keep");
-    }
-
-    #[test]
-    fn padded_tail_copy_handles_all_lengths() {
-        assert_eq!(padded_tail_copy::<8>(b""), [0u8; 8]);
-        assert_eq!(padded_tail_copy::<8>(b"abc"), *b"abc\0\0\0\0\0");
-        assert_eq!(padded_tail_copy::<8>(b"abcdefgh"), *b"abcdefgh");
-        assert_eq!(padded_tail_copy::<8>(b"abcdefghijk"), *b"abcdefgh");
     }
 }

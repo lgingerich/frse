@@ -13,50 +13,44 @@
 
 mod framed;
 mod gather;
-mod pinned;
 mod single_row;
 #[cfg(test)]
 mod tests;
 mod views;
 mod whole_dict;
 
-pub use pinned::FrsePinnedPage;
-
 use std::ops::Range;
 
 use framed::decode_framed_range;
 pub(in crate::page) use framed::{
-    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, SYMBOL_SCRATCH_TILE_BYTES_MAX,
-    decode_delta16_symbol_tile, decode_symbol_2h_or_span, delta16_slice_suffix_bytes,
-    unpack_delta16_tile_meta,
+    FramedTileScratch, decode_framed_range_with_scratch, scan_clean_direct_radix_const_len,
 };
+pub(in crate::page) use gather::decode_indices_framed;
 use gather::{
-    checked_next_offset, collect_tile_ids, compact_masked_tile, count_tile_mask_bits,
-    decode_indices_framed, decode_indices_whole_dict,
+    checked_next_offset, collect_tile_ids, compact_masked_tile, decode_indices_whole_dict,
 };
 use single_row::decode_framed_valid_row;
 use views::{
-    IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_constant_indices_views,
-    decode_constant_range_views, decode_indices_views_framed, decode_indices_views_framed_append,
-    decode_indices_views_whole_dict, decode_range_views_inline_scratch, decode_range_views_into,
-    is_inline_only_o1, push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
+    ConstantRows, IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_constant_views,
+    decode_indices_views_framed, decode_indices_views_whole_dict,
+    decode_range_views_inline_scratch, decode_range_views_into, is_inline_only_o1,
+    push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
 };
-use whole_dict::{FlatDictSlice, decode_from_flat_dict_slice, decode_whole_dictionary_range};
+use whole_dict::{decode_from_flat_dict_slice, decode_whole_dictionary_range};
 
 use super::layout::ResidualLayout;
 use super::repr::{
-    ConstantPage, FramedPage, FrsePage, PageKind, PageValidity, WholeDictView,
+    ConstantPage, FramedPage, FrsePage, PageKind, PageValidity, WholeDictPage, WholeDictView,
     for_each_packed_range_chunk,
 };
 use crate::codecs::mini_block::IdRangeRun;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
     BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, extract_validity_range,
-    is_valid_bit, word_tail_mask,
+    word_tail_mask,
 };
-use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::bytes::fill_repeated_bytes;
 use crate::util::slop::{SIMD_SLOP, with_slop_vec};
-use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
 /// Zero-copy decoding view returned by [`FrsePage::decode`].
@@ -71,6 +65,13 @@ impl<'a> PageDecoder<'a> {
         Self { page }
     }
 
+    /// Borrow the underlying [`FrsePage`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn page(&self) -> FrsePage<'a> {
+        self.page
+    }
+
     /// Decode the entire page sequentially into reusable `output` and `row_offsets`.
     ///
     /// For nullable pages, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
@@ -82,22 +83,8 @@ impl<'a> PageDecoder<'a> {
     /// # Panics
     /// Panics only if a trusted wire buffer contains corrupt inner payloads.
     pub fn all(&self, output: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        let row_count = self.page.row_count() as usize;
-        let total_raw = self.page.total_raw_bytes() as usize;
-        if row_count == 0 || total_raw == 0 {
-            output.clear();
-            resize_zeroed_u32(row_offsets, row_count + 1);
-            return;
-        }
-        resize_for_overwrite_u32(row_offsets, row_count + 1);
-        let written = with_slop_vec(output, 0, total_raw, |buf| {
-            self.decode_range_into(0..self.page.row_count(), buf, row_offsets, total_raw)
-                .expect("total_raw_bytes and row_count + 1 are exact")
-        });
-        assert_eq!(
-            written as usize, total_raw,
-            "decoded byte count must match page total_raw_bytes"
-        );
+        self.range_impl::<false>(0..self.page.row_count(), output, row_offsets)
+            .expect("0..row_count is always in bounds");
     }
 
     /// Decode the entire page sequentially into caller-sized slices.
@@ -122,7 +109,6 @@ impl<'a> PageDecoder<'a> {
             0..self.page.row_count(),
             &mut output[..total_raw],
             &mut row_offsets[..row_count + 1],
-            total_raw,
         )
     }
 
@@ -174,19 +160,16 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<(), FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
         let count = (range.end - range.start) as usize;
-        if count == 0 || self.page.total_raw_bytes() == 0 {
-            if !APPEND {
-                output.clear();
-            }
-            resize_zeroed_u32(row_offsets, count + 1);
-            return Ok(());
-        }
-        let range_bytes = self.range_byte_len(range.clone())?;
+        let range_bytes = if count == 0 || self.page.total_raw_bytes() == 0 {
+            0
+        } else {
+            self.range_byte_len(range.clone())?
+        };
         if range_bytes == 0 {
             if !APPEND {
                 output.clear();
             }
-            resize_zeroed_u32(row_offsets, count + 1);
+            resize_u32::<true>(row_offsets, count + 1);
             return Ok(());
         }
         let base = if APPEND { output.len() } else { 0 };
@@ -195,9 +178,9 @@ impl<'a> PageDecoder<'a> {
             .ok_or(FrseError::LimitExceeded {
                 detail: "decoded output length overflow",
             })?;
-        resize_for_overwrite_u32(row_offsets, count + 1);
+        resize_u32::<false>(row_offsets, count + 1);
         let result = with_slop_vec(output, base, range_bytes, |buf| {
-            self.decode_range_into(range, buf, row_offsets, range_bytes)
+            self.decode_range_into(range, buf, row_offsets)
         });
         match result {
             Ok(written) => {
@@ -274,10 +257,31 @@ impl<'a> PageDecoder<'a> {
             out_views.resize(count, 0u128);
             return Ok(false);
         }
-        if let Some(has_outlined) =
-            self.try_range_views_fast(range.clone(), count, buffer_id, output, out_views)?
-        {
-            return Ok(has_outlined);
+        match self.page.kind() {
+            PageKind::Constant(c) => {
+                let has_outlined = decode_constant_views(
+                    c,
+                    ConstantRows::Range(range),
+                    buffer_id,
+                    output,
+                    out_views,
+                );
+                assert_eq!(out_views.len(), count, "constant view count mismatch");
+                return Ok(has_outlined);
+            }
+            PageKind::WholeDict(wd) => {
+                if let Some(has_outlined) = try_decode_range_views_whole_dict_zero_exp(
+                    wd,
+                    range.clone(),
+                    buffer_id,
+                    output,
+                    out_views,
+                )? {
+                    assert_eq!(out_views.len(), count, "zero-exp dict view count mismatch");
+                    return Ok(has_outlined);
+                }
+            }
+            PageKind::Framed(_) => {}
         }
         let range_bytes = self.range_byte_len(range.clone())?;
         if range_bytes == 0 {
@@ -305,41 +309,7 @@ impl<'a> PageDecoder<'a> {
                 },
             )
         });
-        let has_outlined = match result {
-            Ok(outlined) => outlined,
-            Err(err) => {
-                output.clear();
-                return Err(err);
-            }
-        };
-        assert_eq!(out_views.len(), count, "range_views output count mismatch");
-        if !has_outlined {
-            output.clear();
-        }
-        Ok(has_outlined)
-    }
-
-    fn try_range_views_fast(
-        &self,
-        range: Range<u32>,
-        count: usize,
-        buffer_id: u32,
-        output: &mut Vec<u8>,
-        out_views: &mut Vec<u128>,
-    ) -> Result<Option<bool>, FrseError> {
-        if let PageKind::Constant(c) = self.page.kind() {
-            let has_outlined = decode_constant_range_views(c, range, buffer_id, output, out_views);
-            assert_eq!(out_views.len(), count, "constant view count mismatch");
-            return Ok(Some(has_outlined));
-        }
-        if let PageKind::WholeDict(wd) = self.page.kind()
-            && let Some(has_outlined) =
-                try_decode_range_views_whole_dict_zero_exp(wd, range, buffer_id, output, out_views)?
-        {
-            assert_eq!(out_views.len(), count, "zero-exp dict view count mismatch");
-            return Ok(Some(has_outlined));
-        }
-        Ok(None)
+        finish_views_result(result, count, output, out_views)
     }
 
     /// Gather-decode arbitrary `row_ids` directly into a flat data buffer `output` and 16-byte
@@ -368,12 +338,7 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         out_views: &mut Vec<u128>,
     ) -> Result<bool, FrseError> {
-        let row_count = self.page.row_count();
-        for &id in row_ids {
-            if id >= row_count {
-                return Err(FrseError::id_out_of_bounds(id));
-            }
-        }
+        FrseError::check_ids(row_ids, self.page.row_count())?;
         out_views.clear();
         if row_ids.is_empty() {
             output.clear();
@@ -393,31 +358,16 @@ impl<'a> PageDecoder<'a> {
         };
         let result = match self.page.kind() {
             PageKind::WholeDict(wd) => decode_indices_views_whole_dict(wd, out),
-            PageKind::Constant(c) => Ok(decode_constant_indices_views(
+            PageKind::Constant(c) => Ok(decode_constant_views(
                 c,
-                out.row_ids,
+                ConstantRows::Indices(out.row_ids),
                 out.buffer_id,
                 out.output,
                 out.views,
             )),
-            PageKind::Framed(fp) => decode_indices_views_framed(fp, out),
+            PageKind::Framed(fp) => decode_indices_views_framed(fp, out, None),
         };
-        let has_outlined = match result {
-            Ok(outlined) => outlined,
-            Err(err) => {
-                output.clear();
-                return Err(err);
-            }
-        };
-        assert_eq!(
-            out_views.len(),
-            row_ids.len(),
-            "indices_views output count must match row_ids"
-        );
-        if !has_outlined {
-            output.clear();
-        }
-        Ok(has_outlined)
+        finish_views_result(result, row_ids.len(), output, out_views)
     }
 
     /// Gather-decode arbitrary `row_ids` into reusable flat `output` and `row_offsets`.
@@ -431,12 +381,7 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        let row_count = self.page.row_count();
-        for &id in row_ids {
-            if id >= row_count {
-                return Err(FrseError::id_out_of_bounds(id));
-            }
-        }
+        FrseError::check_ids(row_ids, self.page.row_count())?;
         row_offsets.clear();
         row_offsets.reserve(row_ids.len() + 1);
         row_offsets.push(0);
@@ -493,13 +438,20 @@ impl<'a> PageDecoder<'a> {
                 row_offsets.resize(selected_count + 1, 0);
                 Ok(())
             }
-            MaskRangePlan::Tiled(fp, selected_count) => self.mask_range_tiled(
-                fp,
-                range,
-                (selection_mask, selected_count),
-                output,
-                row_offsets,
-            ),
+            MaskRangePlan::Tiled(fp, selected_count) => {
+                output.clear();
+                output.reserve(self.estimate_selected_bytes(selected_count));
+                row_offsets.clear();
+                row_offsets.reserve(selected_count + 1);
+                row_offsets.push(0);
+                self.decode_masked_tiles(
+                    fp,
+                    range,
+                    selection_mask,
+                    output,
+                    &mut MaskOut::Offsets(row_offsets),
+                )
+            }
             MaskRangePlan::Sparse(selected_ids) => self.indices(&selected_ids, output, row_offsets),
         }
     }
@@ -521,65 +473,127 @@ impl<'a> PageDecoder<'a> {
         // On compressed `Framed` pages (`Symbol`, `Radix`, `RowLz`), bulk SIMD tile decode runs
         // ~3-4x faster per row than scalar `indices` gather, while L1 compaction is ~30 GB/s.
         // Switch to adaptive 256-row tiled bulk-decode + compact once selectivity >= 25%.
-        if let Some(fp) = self.tiled_mask_framed_page(selected_count, range_len) {
+        if selected_count.saturating_mul(4) >= range_len
+            && let PageKind::Framed(fp) = self.page.kind()
+            && !matches!(
+                fp.layout.residuals,
+                ResidualLayout::Raw { .. } | ResidualLayout::Empty
+            )
+        {
             return Ok(MaskRangePlan::Tiled(fp, selected_count));
         }
         let mut selected_ids = Vec::with_capacity(selected_count);
-        for bit_idx in MaskBitIter::new(selection_mask, range_len) {
+        let _ = for_each_mask_bit(selection_mask, range_len, |bit_idx| {
             selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
-        }
+            Ok(())
+        });
         Ok(MaskRangePlan::Sparse(selected_ids))
     }
 
-    fn mask_range_tiled(
+    fn decode_masked_tiles(
         &self,
         fp: FramedPage<'_>,
         range: Range<u32>,
-        (selection_mask, selected_count): (&[u64], usize),
+        selection_mask: &[u64],
         output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
+        out: &mut MaskOut<'_>,
     ) -> Result<(), FrseError> {
         let lens = fp.row_lens()?;
-        output.clear();
-        output.reserve(self.estimate_selected_bytes(selected_count));
-        row_offsets.clear();
-        row_offsets.reserve(selected_count + 1);
-        row_offsets.push(0);
+        let range_len = (range.end - range.start) as usize;
+        let (mut tile_data, mut tile_offs) = (Vec::new(), Vec::new());
+        let mut sparse_ids = Vec::with_capacity(MASK_TILE_ROWS);
+        let mut tile_rel = 0usize;
+        while tile_rel < range_len {
+            let tile_rows = (range_len - tile_rel).min(MASK_TILE_ROWS);
+            let w0 = tile_rel >> BITMAP_WORD_SHIFT;
+            let tile_mask = &selection_mask[w0..w0 + tile_rows.div_ceil(BITMAP_WORD_BITS)];
+            let (tile_sel, _) = count_mask_bits(tile_mask, tile_rows)?;
+            if tile_sel > 0 {
+                let start = range.start + narrow::<u32, _>(tile_rel);
+                let tile_range = start..start + narrow::<u32, _>(tile_rows);
+                let tile_bytes = lens
+                    .offset_at(tile_range.end as usize)
+                    .checked_sub(lens.offset_at(start as usize))
+                    .ok_or(FrseError::CorruptBlock {
+                        detail: "row_lens tile offsets are non-monotonic",
+                    })? as usize;
+                if tile_sel == tile_rows {
+                    self.push_full_mask_tile(
+                        fp,
+                        tile_range,
+                        tile_bytes,
+                        (&mut tile_data, &mut tile_offs),
+                        (output, out),
+                    )?;
+                } else if tile_sel.saturating_mul(4) >= tile_rows
+                    && tile_bytes <= MASK_TILE_MAX_BYTES
+                {
+                    let slice = self.decode_tile_into_scratch(
+                        tile_range,
+                        tile_bytes,
+                        &mut tile_data,
+                        &mut tile_offs,
+                    )?;
+                    out.push_compact(
+                        (slice, tile_bytes, &tile_offs),
+                        (tile_mask, tile_rows),
+                        output,
+                    )?;
+                } else {
+                    collect_tile_ids(start, tile_mask, tile_rows, &mut sparse_ids);
+                    out.push_sparse(fp, &sparse_ids, output)?;
+                }
+            }
+            tile_rel += tile_rows;
+        }
+        Ok(())
+    }
 
-        for_each_mask_tile(lens, range, selection_mask, |tile, scratch| {
-            if tile.is_full() {
+    fn push_full_mask_tile(
+        &self,
+        fp: FramedPage<'_>,
+        tile_range: Range<u32>,
+        tile_bytes: usize,
+        (tile_data, tile_offs): (&mut Vec<u8>, &mut Vec<u32>),
+        (output, out): (&mut Vec<u8>, &mut MaskOut<'_>),
+    ) -> Result<(), FrseError> {
+        match out {
+            MaskOut::Offsets(row_offsets) => {
                 let base = output.len();
-                self.append_range(tile.range, output, &mut scratch.tile_offs)?;
-                for &off in &scratch.tile_offs[1..] {
+                self.append_range(tile_range, output, tile_offs)?;
+                for &off in &tile_offs[1..] {
                     row_offsets.push(checked_next_offset(base, off as usize)?);
                 }
-            } else if tile.use_bulk_compact() {
-                let tile_bytes = tile.bytes as usize;
-                let tile_slice = self.decode_tile_into_scratch(
-                    tile.range,
-                    tile_bytes,
-                    &mut scratch.tile_data,
-                    &mut scratch.tile_offs,
-                )?;
-                compact_masked_tile(
-                    (&tile_slice[..tile_bytes], &scratch.tile_offs),
-                    tile.mask,
-                    tile.row_count as usize,
-                    output,
-                    row_offsets,
-                )?;
-            } else {
-                collect_tile_ids(
-                    tile.range.start,
-                    tile.mask,
-                    tile.row_count as usize,
-                    &mut scratch.sparse_ids,
-                );
-                let base = output.len();
-                decode_indices_framed(fp, &scratch.sparse_ids, base, output, row_offsets)?;
             }
-            Ok(())
-        })
+            MaskOut::Views {
+                buffer_id,
+                inline_only,
+                has_outlined,
+                views,
+            } => {
+                let cp = fp.const_prefix();
+                if *inline_only {
+                    let slice = self
+                        .decode_tile_into_scratch(tile_range, tile_bytes, tile_data, tile_offs)?;
+                    FrseError::ensure_corrupt(
+                        !push_views_from_tile(slice, tile_offs, cp, (0, *buffer_id), false, views),
+                        "inline-only masked view tile contained out-of-line row",
+                    )?;
+                } else {
+                    let base = output.len();
+                    self.append_range(tile_range, output, tile_offs)?;
+                    *has_outlined |= push_views_from_tile(
+                        &output[base..],
+                        tile_offs,
+                        cp,
+                        (narrow(base), *buffer_id),
+                        false,
+                        views,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Gather-decode all rows selected by a 64-bit LSB-first `selection_mask` directly into a flat
@@ -636,167 +650,56 @@ impl<'a> PageDecoder<'a> {
                 out_views.resize(selected_count, 0u128);
                 Ok(false)
             }
-            MaskRangePlan::Tiled(fp, selected_count) => self.mask_range_views_tiled(
-                fp,
-                range,
-                (selection_mask, selected_count),
-                (buffer_id, output, out_views),
-            ),
+            MaskRangePlan::Tiled(fp, selected_count) => {
+                // Never trust an unvalidated `total_raw_bytes <= 12` header field on `open_trusted`
+                // pages; derive `inline_only` only from validated totals or an exact `Constant` `row_lens`.
+                let inline_only = (self.page.validated && self.page.total_raw_bytes() <= 12)
+                    || fp.row_lens()?.constant_value().is_some_and(|v| v <= 12);
+                output.clear();
+                if !inline_only {
+                    output.reserve(self.estimate_selected_bytes(selected_count));
+                }
+                out_views.clear();
+                out_views.reserve(selected_count);
+                let mut out = MaskOut::Views {
+                    buffer_id,
+                    inline_only,
+                    has_outlined: false,
+                    views: out_views,
+                };
+                let res = self.decode_masked_tiles(fp, range, selection_mask, output, &mut out);
+                let outlined = matches!(
+                    out,
+                    MaskOut::Views {
+                        has_outlined: true,
+                        ..
+                    }
+                );
+                finish_views_result(res.map(|()| outlined), selected_count, output, out_views)
+            }
             MaskRangePlan::Sparse(selected_ids) => {
                 self.indices_views(&selected_ids, buffer_id, output, out_views)
             }
         }
     }
 
-    fn mask_range_views_tiled(
-        &self,
-        fp: FramedPage<'_>,
-        range: Range<u32>,
-        (selection_mask, selected_count): (&[u64], usize),
-        (buffer_id, output, out_views): (u32, &mut Vec<u8>, &mut Vec<u128>),
-    ) -> Result<bool, FrseError> {
-        let lens = fp.row_lens()?;
-        // Never trust an unvalidated `total_raw_bytes <= 12` header field on `open_trusted` pages;
-        // derive `inline_only` only from validated totals or an exact `Constant` `row_lens`.
-        let inline_only = (self.page.validated && self.page.total_raw_bytes() <= 12)
-            || lens.constant_value().is_some_and(|v| v <= 12);
-        output.clear();
-        if !inline_only {
-            output.reserve(self.estimate_selected_bytes(selected_count));
-        }
-        out_views.clear();
-        out_views.reserve(selected_count);
-
-        let mut has_outlined = false;
-        let result = for_each_mask_tile(lens, range, selection_mask, |tile, scratch| {
-            has_outlined |= self.mask_views_tile_step(
-                fp,
-                tile,
-                (buffer_id, inline_only),
-                scratch,
-                (output, out_views),
-            )?;
-            Ok(())
-        });
-        if let Err(err) = result {
-            output.clear();
-            return Err(err);
-        }
-        assert_eq!(
-            out_views.len(),
-            selected_count,
-            "mask_range_views output count must match selected_count"
-        );
-        if !has_outlined {
-            output.clear();
-        }
-        Ok(has_outlined)
-    }
-
-    fn mask_views_tile_step(
-        &self,
-        fp: FramedPage<'_>,
-        tile: MaskTile<'_>,
-        (buffer_id, inline_only): (u32, bool),
-        scratch: &mut MaskTileScratch,
-        (output, out_views): (&mut Vec<u8>, &mut Vec<u128>),
-    ) -> Result<bool, FrseError> {
-        let tile_row_count = tile.row_count as usize;
-        let tile_bytes = tile.bytes as usize;
-        if tile.is_full() {
-            let cp = fp.const_prefix();
-            if inline_only {
-                let tile_slice = self.decode_tile_into_scratch(
-                    tile.range,
-                    tile_bytes,
-                    &mut scratch.tile_data,
-                    &mut scratch.tile_offs,
-                )?;
-                if push_views_from_tile(
-                    tile_slice,
-                    &scratch.tile_offs,
-                    cp,
-                    (0, buffer_id),
-                    false,
-                    out_views,
-                ) {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "inline-only masked view tile contained out-of-line row",
-                    });
-                }
-                return Ok(false);
-            }
-            let base = output.len();
-            self.append_range(tile.range, output, &mut scratch.tile_offs)?;
-            return Ok(push_views_from_tile(
-                &output[base..],
-                &scratch.tile_offs,
-                cp,
-                (narrow(base), buffer_id),
-                false,
-                out_views,
-            ));
-        }
-        if tile.use_bulk_compact() {
-            let tile_slice = self.decode_tile_into_scratch(
-                tile.range,
-                tile_bytes,
-                &mut scratch.tile_data,
-                &mut scratch.tile_offs,
-            )?;
-            return compact_masked_tile_views(
-                (tile_slice, &scratch.tile_offs),
-                (tile.mask, tile_row_count),
-                (buffer_id, inline_only),
-                output,
-                out_views,
-            );
-        }
-        collect_tile_ids(
-            tile.range.start,
-            tile.mask,
-            tile_row_count,
-            &mut scratch.sparse_ids,
-        );
-        decode_indices_views_framed_append(
-            fp,
-            IndicesViewsOut {
-                row_ids: &scratch.sparse_ids,
-                buffer_id,
-                output,
-                views: out_views,
-            },
-            inline_only,
+    #[inline]
+    fn estimate_selected_bytes(&self, selected_count: usize) -> usize {
+        u64_to_usize(
+            (u64::from(self.page.total_raw_bytes()) * selected_count as u64)
+                / u64::from(self.page.row_count().max(1)),
         )
     }
 
-    #[inline]
-    fn tiled_mask_framed_page(
-        &self,
-        selected_count: usize,
-        range_len: usize,
-    ) -> Option<FramedPage<'a>> {
-        if selected_count.saturating_mul(4) < range_len {
-            return None;
+    #[inline(always)]
+    fn valid_row_len(&self, row_id: u32) -> Result<Option<u32>, FrseError> {
+        if row_id >= self.page.row_count() {
+            return Err(FrseError::id_out_of_bounds(row_id));
         }
-        match self.page.kind() {
-            PageKind::Framed(fp)
-                if !matches!(
-                    fp.layout.residuals,
-                    ResidualLayout::Raw { .. } | ResidualLayout::Empty
-                ) =>
-            {
-                Some(fp)
-            }
-            _ => None,
+        if !self.page.is_row_valid(row_id as usize) {
+            return Ok(None);
         }
-    }
-
-    #[inline]
-    fn estimate_selected_bytes(&self, selected_count: usize) -> usize {
-        let est = (u64::from(self.page.total_raw_bytes()) * selected_count as u64)
-            / u64::from(self.page.row_count().max(1));
-        u64_to_usize(est)
+        Ok(Some(self.page.byte_len(row_id)?))
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
@@ -808,19 +711,15 @@ impl<'a> PageDecoder<'a> {
     /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= page.row_count()`.
     #[inline]
     pub fn row(&self, row_id: u32, output: &mut Vec<u8>) -> Result<bool, FrseError> {
-        if row_id >= self.page.row_count() {
-            return Err(FrseError::id_out_of_bounds(row_id));
-        }
-        output.clear();
-        if !self.page.is_row_valid(row_id as usize) {
+        let Some(len) = self.valid_row_len(row_id)? else {
+            output.clear();
             return Ok(false);
+        };
+        output.clear();
+        if len > 0 {
+            output.resize(len as usize, 0);
+            self.decode_valid_row_into(row_id as usize, output);
         }
-        let len = self.page.byte_len(row_id)? as usize;
-        if len == 0 {
-            return Ok(true);
-        }
-        output.resize(len, 0);
-        self.decode_valid_row_into(row_id as usize, output);
         Ok(true)
     }
 
@@ -834,13 +733,9 @@ impl<'a> PageDecoder<'a> {
     /// [`FrseError::BufferTooSmall`] if `output.len() < page.rows().byte_len(row_id)`.
     #[inline]
     pub fn row_into(&self, row_id: u32, output: &mut [u8]) -> Result<Option<u32>, FrseError> {
-        if row_id >= self.page.row_count() {
-            return Err(FrseError::id_out_of_bounds(row_id));
-        }
-        if !self.page.is_row_valid(row_id as usize) {
+        let Some(len) = self.valid_row_len(row_id)? else {
             return Ok(None);
-        }
-        let len = self.page.byte_len(row_id)?;
+        };
         if output.len() < len as usize {
             return Err(FrseError::buffer_too_small(u64::from(len)));
         }
@@ -879,18 +774,23 @@ impl<'a> PageDecoder<'a> {
         row_ids: &[u32],
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
-        let row_count = self.page.row_count();
-        for &id in row_ids {
-            if id >= row_count {
-                return Err(FrseError::id_out_of_bounds(id));
-            }
-        }
-        Ok(pack_validity_bits(
+        FrseError::check_ids(row_ids, self.page.row_count())?;
+        pack_validity_with(
             self.page.page_validity(),
             row_ids.len(),
             output,
-            row_ids.iter().map(|&id| id as usize),
-        ))
+            |v, out| {
+                let mut any_null = false;
+                for (i, &id) in row_ids.iter().enumerate() {
+                    if v.is_valid(id as usize) {
+                        out[i >> BYTE_SHIFT] |= 1u8 << (i & BYTE_BIT_MASK);
+                    } else {
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            },
+        )
     }
 
     /// Gather the LSB-first validity bitmap for rows selected by `selection_mask` into `output`.
@@ -904,12 +804,24 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<bool, FrseError> {
         let row_count = self.page.row_count() as usize;
         let (selected_count, _) = count_mask_bits(selection_mask, row_count)?;
-        Ok(pack_validity_bits(
+        pack_validity_with(
             self.page.page_validity(),
             selected_count,
             output,
-            MaskBitIter::new(selection_mask, row_count),
-        ))
+            |v, out| {
+                let (mut i, mut any_null) = (0usize, false);
+                for_each_mask_bit(selection_mask, row_count, |idx| {
+                    if v.is_valid(idx) {
+                        out[i >> BYTE_SHIFT] |= 1u8 << (i & BYTE_BIT_MASK);
+                    } else {
+                        any_null = true;
+                    }
+                    i += 1;
+                    Ok(())
+                })?;
+                Ok(any_null)
+            },
+        )
     }
 
     // ============================================================================================
@@ -922,29 +834,10 @@ impl<'a> PageDecoder<'a> {
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
-                let dict_count = wd.dict_count() as usize;
-                let ids_view = wd.ids_view()?;
-                let dict_lens_view = wd.dict_row_lens()?;
-                let range_len = (range.end - range.start) as usize;
-                let mut dict_lens = Vec::new();
-                let use_table = range_len >= (dict_count / 2).max(16);
-                if use_table {
-                    dict_lens.reserve(dict_count);
-                    for_each_packed_range_chunk(dict_lens_view, 0..dict_count, |chunk| {
-                        dict_lens.extend_from_slice(chunk);
-                    });
-                }
                 let mut total = 0usize;
-                ids_view.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
-                    for &id in chunk {
-                        let entry_len = if use_table {
-                            dict_lens[id as usize]
-                        } else {
-                            dict_lens_view.value_at(id as usize)
-                        };
-                        total += entry_len as usize;
-                    }
-                });
+                wd.for_each_row_len_in_range(range.start as usize..range.end as usize, |len| {
+                    total += len as usize;
+                })?;
                 Ok(total)
             }
             PageKind::Constant(c) => constant_range_byte_len(c, range),
@@ -974,7 +867,7 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<&'s [u8], FrseError> {
         let count = (range.end - range.start) as usize;
         if count == 0 || tile_bytes == 0 {
-            resize_zeroed_u32(scratch_offs, count + 1);
+            resize_u32::<true>(scratch_offs, count + 1);
             return Ok(&[]);
         }
         let need = tile_bytes
@@ -985,9 +878,8 @@ impl<'a> PageDecoder<'a> {
         if scratch_data.len() < need {
             scratch_data.resize(need, 0);
         }
-        resize_for_overwrite_u32(scratch_offs, count + 1);
-        let written =
-            self.decode_range_into(range, &mut scratch_data[..need], scratch_offs, tile_bytes)?;
+        resize_u32::<false>(scratch_offs, count + 1);
+        let written = self.decode_range_into(range, &mut scratch_data[..need], scratch_offs)?;
         assert_eq!(
             written as usize, tile_bytes,
             "decoded tile byte count must match tile_bytes"
@@ -1000,7 +892,6 @@ impl<'a> PageDecoder<'a> {
         range: Range<u32>,
         output: &mut [u8],
         row_offsets: &mut [u32],
-        exact_bytes: usize,
     ) -> Result<u32, FrseError> {
         row_offsets[0] = 0;
         let out = RangeOut {
@@ -1008,9 +899,7 @@ impl<'a> PageDecoder<'a> {
             row_offsets,
         };
         match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                Ok(decode_whole_dictionary_range(wd, range, out, exact_bytes))
-            }
+            PageKind::WholeDict(wd) => Ok(decode_whole_dictionary_range(wd, range, out)),
             PageKind::Constant(c) => decode_constant_range(c, range, out),
             PageKind::Framed(fp) => decode_framed_range(fp, range, out),
         }
@@ -1036,7 +925,7 @@ impl WholeDictView<'_> {
     /// clearing both buffers first. Works for both flat and compressed dictionary encodings.
     #[inline]
     pub fn materialize_dict(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
-        PageDecoder::new(self.dict_page).all(data, offsets);
+        PageDecoder::new(self.wd.dict_page()).all(data, offsets);
     }
 
     /// Expand all rows of this `WholeDictionary` page directly from a caller-materialized
@@ -1061,25 +950,22 @@ impl WholeDictView<'_> {
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
         let dict_count = self.dictionary_count() as usize;
-        if dict_offsets.len() != dict_count + 1
-            || dict_offsets[0] != 0
-            || dict_offsets[dict_count] as usize > dict_data.len()
-            || !dict_offsets.is_sorted()
-        {
-            return Err(FrseError::CorruptBlock {
-                detail: "dict_offsets must be monotonic, start at 0, and stay within dict_data",
-            });
-        }
-        let row_count = self.row_count as usize;
-        if row_count == 0 {
-            output.clear();
-            resize_zeroed_u32(row_offsets, 1);
-            return Ok(());
-        }
-        let exact_u32 = self.checked_decoded_bytes(dict_offsets, dict_count)?;
+        FrseError::ensure_corrupt(
+            dict_offsets.len() == dict_count + 1
+                && dict_offsets[0] == 0
+                && dict_offsets[dict_count] as usize <= dict_data.len()
+                && dict_offsets.is_sorted(),
+            "dict_offsets must be monotonic, start at 0, and stay within dict_data",
+        )?;
+        let row_count = self.row_count() as usize;
+        let exact_u32 = if row_count == 0 {
+            0
+        } else {
+            self.checked_decoded_bytes(dict_offsets, dict_count)?
+        };
         if exact_u32 == 0 {
             output.clear();
-            resize_zeroed_u32(row_offsets, row_count + 1);
+            resize_u32::<true>(row_offsets, row_count + 1);
             return Ok(());
         }
         let exact = exact_u32 as usize;
@@ -1088,7 +974,7 @@ impl WholeDictView<'_> {
             .ok_or(FrseError::LimitExceeded {
                 detail: "decoded output length overflow",
             })?;
-        resize_for_overwrite_u32(row_offsets, row_count + 1);
+        resize_u32::<false>(row_offsets, row_count + 1);
         let written = with_slop_vec(output, 0, exact, |buf| {
             decode_from_flat_dict_slice(
                 FlatDictSlice {
@@ -1096,12 +982,11 @@ impl WholeDictView<'_> {
                     offsets: dict_offsets,
                 },
                 self.ids,
-                0..self.row_count,
+                0..self.row_count(),
                 RangeOut {
                     output: buf,
                     row_offsets,
                 },
-                exact,
             )
         });
         assert_eq!(
@@ -1118,35 +1003,25 @@ impl WholeDictView<'_> {
     ) -> Result<u32, FrseError> {
         let mut total_bytes = 0u64;
         let mut id_oob = false;
+        let mut add = |id: u32, count: usize| {
+            let i = id as usize;
+            if i >= dict_count {
+                id_oob = true;
+            } else {
+                let entry_len = u64::from(dict_offsets[i + 1] - dict_offsets[i]);
+                total_bytes = total_bytes.saturating_add(entry_len.saturating_mul(count as u64));
+            }
+        };
         self.ids
-            .for_each_range_runs(0..self.row_count as usize, |run| match run {
-                IdRangeRun::Repeat { id, count } => {
-                    let i = id as usize;
-                    if i >= dict_count {
-                        id_oob = true;
-                        return;
-                    }
-                    let entry_len = u64::from(dict_offsets[i + 1] - dict_offsets[i]);
-                    total_bytes =
-                        total_bytes.saturating_add(entry_len.saturating_mul(count as u64));
-                }
+            .for_each_range_runs(0..self.row_count() as usize, |run| match run {
+                IdRangeRun::Repeat { id, count } => add(id, count),
                 IdRangeRun::Slice(chunk) => {
                     for &id in chunk {
-                        let i = id as usize;
-                        if i >= dict_count {
-                            id_oob = true;
-                            return;
-                        }
-                        total_bytes = total_bytes
-                            .saturating_add(u64::from(dict_offsets[i + 1] - dict_offsets[i]));
+                        add(id, 1);
                     }
                 }
             });
-        if id_oob {
-            return Err(FrseError::CorruptBlock {
-                detail: "WholeDictionary ID out of bounds",
-            });
-        }
+        FrseError::ensure_corrupt(!id_oob, "WholeDictionary ID out of bounds")?;
         u32::try_from(total_bytes).map_err(|_| FrseError::OffsetOverflow {
             detail: "decoded WholeDictionary output exceeds u32::MAX",
         })
@@ -1177,7 +1052,7 @@ impl WholeDictView<'_> {
         let end = start
             .checked_add(group_size)
             .map_or(dict_count, |e| e.min(dict_count));
-        PageDecoder::new(self.dict_page).range(start..end, out_data, out_offsets)
+        PageDecoder::new(self.wd.dict_page()).range(start..end, out_data, out_offsets)
     }
 
     /// Decode dictionary entry `dictionary_id` into `buf` (clearing `buf` first).
@@ -1190,7 +1065,7 @@ impl WholeDictView<'_> {
         dictionary_id: u32,
         buf: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        let _ = PageDecoder::new(self.dict_page).row(dictionary_id, buf)?;
+        let _ = PageDecoder::new(self.wd.dict_page()).row(dictionary_id, buf)?;
         Ok(())
     }
 
@@ -1208,7 +1083,7 @@ impl WholeDictView<'_> {
         output: &mut Vec<u8>,
         offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        PageDecoder::new(self.dict_page).indices(dictionary_ids, output, offsets)
+        PageDecoder::new(self.wd.dict_page()).indices(dictionary_ids, output, offsets)
     }
 
     /// Visit every `(id, entry)` in ascending ID order.
@@ -1221,17 +1096,16 @@ impl WholeDictView<'_> {
             return;
         }
         if let Some(flat) = self.flat {
-            let mut len_buf = [0u32; PACKED_GROUP_SIZE];
             let mut byte_pos = 0usize;
-            for g in 0..flat.lens.group_count() {
-                let base = narrow::<u32, _>(g * PACKED_GROUP_SIZE);
-                let glen = flat.lens.unpack_group(g, &mut len_buf);
-                for (lane, &len) in len_buf[..glen].iter().enumerate() {
+            let mut id = 0u32;
+            for_each_packed_range_chunk(flat.lens, 0..count as usize, |chunk| {
+                for &len in chunk {
                     let end = byte_pos + len as usize;
-                    visit(base + narrow::<u32, _>(lane), &flat.data[byte_pos..end]);
+                    visit(id, &flat.data[byte_pos..end]);
                     byte_pos = end;
+                    id += 1;
                 }
-            }
+            });
             return;
         }
         let mut data = Vec::new();
@@ -1239,7 +1113,7 @@ impl WholeDictView<'_> {
         let mut start = 0u32;
         while start < count {
             let end = start.checked_add(64).map_or(count, |e| e.min(count));
-            PageDecoder::new(self.dict_page)
+            PageDecoder::new(self.wd.dict_page())
                 .range(start..end, &mut data, &mut offsets)
                 .expect("validated dict_page chunk range");
             for (i, w) in offsets.windows(2).enumerate() {
@@ -1253,109 +1127,209 @@ impl WholeDictView<'_> {
     }
 }
 
-struct RangeOut<'a> {
-    output: &'a mut [u8],
-    row_offsets: &'a mut [u32],
+pub(in crate::page) struct RangeOut<'a> {
+    pub(in crate::page) output: &'a mut [u8],
+    pub(in crate::page) row_offsets: &'a mut [u32],
 }
+
+pub(in crate::page) enum RadixRegs<S: fearless_simd::Simd> {
+    Nibble16(crate::codecs::radix::NibbleSimdRegisters<S>),
+    SkeletonNibble16Fast {
+        nibble: crate::codecs::radix::NibbleSimdRegisters<S>,
+        skel: crate::codecs::radix::SkeletonSimdRegisters<S>,
+    },
+    SkeletonNibble16General(crate::codecs::radix::NibbleSimdRegisters<S>),
+    Radix64(crate::codecs::radix::Radix64SimdRegisters<S>),
+}
+
+impl<S: fearless_simd::Simd> RadixRegs<S> {
+    #[inline(always)]
+    pub(in crate::page) fn load(simd: S, meta: &super::repr::ParsedRadixMeta) -> Self {
+        use crate::codecs::radix::{
+            NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters,
+        };
+        match meta {
+            super::repr::ParsedRadixMeta::Nibble16 { alphabet } => {
+                Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
+            }
+            super::repr::ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                let skel = SkeletonSimdRegisters::load(simd, skeleton);
+                if skel.uses_fast_path() {
+                    Self::SkeletonNibble16Fast { nibble, skel }
+                } else {
+                    Self::SkeletonNibble16General(nibble)
+                }
+            }
+            super::repr::ParsedRadixMeta::Radix64 { alphabet } => {
+                Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
+            }
+        }
+    }
+}
+
+/// Dispatch a monomorphized SIMD row-decode closure for `(regs, meta)` without trait/visitor
+/// boilerplate.
+macro_rules! dispatch_radix_kernel {
+    ($simd:expr, $regs:expr, $meta:expr, |$decode:ident| $body:expr) => {
+        match ($regs, $meta) {
+            (&$crate::page::decode::RadixRegs::Nibble16(nibble), _) => {
+                let $decode = move |packed: &[u8], _plen: usize, res_len: usize, dst: &mut [u8]| {
+                    $crate::codecs::radix::decode_nibble16_simd(
+                        $simd, packed, res_len, nibble, dst,
+                    );
+                };
+                $body
+            }
+            (
+                &$crate::page::decode::RadixRegs::Radix64(r64),
+                $crate::page::repr::ParsedRadixMeta::Radix64 { alphabet },
+            ) => {
+                let $decode = move |packed: &[u8], plen: usize, res_len: usize, dst: &mut [u8]| {
+                    $crate::codecs::radix::decode_radix64_simd(
+                        packed,
+                        0..plen,
+                        res_len,
+                        r64,
+                        alphabet,
+                        dst,
+                    );
+                };
+                $body
+            }
+            (
+                &$crate::page::decode::RadixRegs::SkeletonNibble16Fast { nibble, skel },
+                $crate::page::repr::ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode =
+                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
+                        skeleton.decode_fast_simd($simd, packed, nibble, skel, dst);
+                    };
+                $body
+            }
+            (
+                &$crate::page::decode::RadixRegs::SkeletonNibble16General(nibble),
+                $crate::page::repr::ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode =
+                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
+                        skeleton.decode_simd($simd, packed, nibble, dst);
+                    };
+                $body
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        }
+    };
+}
+pub(super) use dispatch_radix_kernel;
 
 const MASK_TILE_WORDS: usize = 4;
 const MASK_TILE_ROWS: usize = MASK_TILE_WORDS * BITMAP_WORD_BITS;
 const MASK_TILE_MAX_BYTES: usize = 256 * 1024;
 
-struct MaskTile<'a> {
-    range: Range<u32>,
-    mask: &'a [u64],
-    row_count: u32,
-    selected: u32,
-    bytes: u32,
+enum MaskOut<'a> {
+    Offsets(&'a mut Vec<u32>),
+    Views {
+        buffer_id: u32,
+        inline_only: bool,
+        has_outlined: bool,
+        views: &'a mut Vec<u128>,
+    },
 }
 
-impl MaskTile<'_> {
-    #[inline(always)]
-    const fn is_full(&self) -> bool {
-        self.selected == self.row_count
-    }
-
-    #[inline(always)]
-    const fn use_bulk_compact(&self) -> bool {
-        (self.selected as usize).saturating_mul(4) >= self.row_count as usize
-            && (self.bytes as usize) <= MASK_TILE_MAX_BYTES
-    }
-}
-
-struct MaskTileScratch {
-    tile_data: Vec<u8>,
-    tile_offs: Vec<u32>,
-    sparse_ids: Vec<u32>,
-}
-
-fn for_each_mask_tile(
-    lens: IndexedPackedU32<'_>,
-    range: Range<u32>,
-    selection_mask: &[u64],
-    mut visit: impl FnMut(MaskTile<'_>, &mut MaskTileScratch) -> Result<(), FrseError>,
-) -> Result<(), FrseError> {
-    let range_len = (range.end - range.start) as usize;
-    let mut scratch = MaskTileScratch {
-        tile_data: Vec::new(),
-        tile_offs: Vec::new(),
-        sparse_ids: Vec::with_capacity(MASK_TILE_ROWS),
-    };
-    let mut tile_rel = 0usize;
-    while tile_rel < range_len {
-        let tile_row_count = (range_len - tile_rel).min(MASK_TILE_ROWS);
-        let tile_word_start = tile_rel >> BITMAP_WORD_SHIFT;
-        let tile_words = tile_row_count.div_ceil(BITMAP_WORD_BITS);
-        let tile_mask = &selection_mask[tile_word_start..tile_word_start + tile_words];
-        let tile_sel = count_tile_mask_bits(tile_mask, tile_row_count);
-        if tile_sel > 0 {
-            let tile_start = range.start + narrow::<u32, _>(tile_rel);
-            let tile_end = tile_start + narrow::<u32, _>(tile_row_count);
-            let tile_bytes = lens
-                .offset_at(tile_end as usize)
-                .checked_sub(lens.offset_at(tile_start as usize))
-                .ok_or(FrseError::CorruptBlock {
-                    detail: "row_lens tile offsets are non-monotonic",
-                })?;
-            visit(
-                MaskTile {
-                    range: tile_start..tile_end,
-                    mask: tile_mask,
-                    row_count: narrow(tile_row_count),
-                    selected: narrow(tile_sel),
-                    bytes: tile_bytes,
-                },
-                &mut scratch,
-            )?;
+impl MaskOut<'_> {
+    fn push_compact(
+        &mut self,
+        (slice, tile_bytes, tile_offs): (&[u8], usize, &[u32]),
+        (tile_mask, tile_rows): (&[u64], usize),
+        output: &mut Vec<u8>,
+    ) -> Result<(), FrseError> {
+        match self {
+            Self::Offsets(offs) => compact_masked_tile(
+                (&slice[..tile_bytes], tile_offs),
+                tile_mask,
+                tile_rows,
+                output,
+                offs,
+            ),
+            Self::Views {
+                buffer_id,
+                inline_only,
+                has_outlined,
+                views,
+            } => {
+                *has_outlined |= compact_masked_tile_views(
+                    (slice, tile_offs),
+                    (tile_mask, tile_rows),
+                    (*buffer_id, *inline_only),
+                    output,
+                    views,
+                )?;
+                Ok(())
+            }
         }
-        tile_rel += tile_row_count;
     }
-    Ok(())
+
+    fn push_sparse(
+        &mut self,
+        fp: FramedPage<'_>,
+        row_ids: &[u32],
+        output: &mut Vec<u8>,
+    ) -> Result<(), FrseError> {
+        match self {
+            Self::Offsets(offs) => decode_indices_framed(fp, row_ids, output.len(), output, offs),
+            Self::Views {
+                buffer_id,
+                inline_only,
+                has_outlined,
+                views,
+            } => {
+                let out = IndicesViewsOut {
+                    row_ids,
+                    buffer_id: *buffer_id,
+                    output,
+                    views,
+                };
+                *has_outlined |= decode_indices_views_framed(fp, out, Some(*inline_only))?;
+                Ok(())
+            }
+        }
+    }
 }
 
-/// Resize `vec` to `len` zeroed `u32`s using `alloc_zeroed` (`vec![0u32; len]`) when `vec` has no
-/// capacity yet, avoiding an explicit `memset(0)` on fresh buffers while preserving caller buffer
-/// reuse when `vec.capacity() > 0`.
-#[inline(always)]
-fn resize_zeroed_u32(vec: &mut Vec<u32>, len: usize) {
-    vec.clear();
-    if vec.capacity() == 0 {
-        *vec = vec![0u32; len];
-    } else {
-        vec.resize(len, 0);
-    }
-}
-
-/// Resize `vec` to `len` without clearing already-initialized elements so reused offset buffers
-/// skip a full-buffer `memset(0)` when the decoder overwrites `vec[1..len]`. Always resets
-/// `vec[0] = 0` when `len > 0`.
+/// Finalize a view-decode result: clear `output` on error or when `!has_outlined`, and assert
+/// the exact view count.
 #[inline]
-fn resize_for_overwrite_u32(vec: &mut Vec<u32>, len: usize) {
+fn finish_views_result(
+    result: Result<bool, FrseError>,
+    expected_count: usize,
+    output: &mut Vec<u8>,
+    out_views: &[u128],
+) -> Result<bool, FrseError> {
+    let has_outlined = result.inspect_err(|_| output.clear())?;
+    assert_eq!(
+        out_views.len(),
+        expected_count,
+        "decoded view count must match requested row count"
+    );
+    if !has_outlined {
+        output.clear();
+    }
+    Ok(has_outlined)
+}
+
+/// Resize `vec` to `len`: uses `alloc_zeroed` when fresh; when `ZERO_ALL` is `false`, keeps
+/// existing capacity without zero-filling overwritten elements (always resetting `vec[0] = 0`).
+#[inline]
+fn resize_u32<const ZERO_ALL: bool>(vec: &mut Vec<u32>, len: usize) {
+    if ZERO_ALL {
+        vec.clear();
+    }
     if vec.capacity() == 0 {
         *vec = vec![0u32; len];
     } else {
         vec.resize(len, 0);
-        if let Some(first) = vec.first_mut() {
+        if !ZERO_ALL && let Some(first) = vec.first_mut() {
             *first = 0;
         }
     }
@@ -1368,62 +1342,38 @@ fn count_mask_bits(selection_mask: &[u64], row_count: usize) -> Result<(usize, b
     }
     let mut all_selected = true;
     let mut selected_count = 0usize;
-    for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
+    for (word_idx, &word) in selection_mask[..required_words].iter().enumerate() {
         let count = (row_count - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
         let tail = word_tail_mask(count);
         let masked = word & tail;
-        if masked != tail {
-            all_selected = false;
-        }
+        all_selected &= masked == tail;
         selected_count += masked.count_ones() as usize;
     }
     Ok((selected_count, all_selected))
 }
 
-struct MaskBitIter<'a> {
-    mask: &'a [u64],
-    word_idx: u32,
-    required_words: u32,
-    row_count: u32,
-    bits: u64,
-}
-
-impl<'a> MaskBitIter<'a> {
-    #[inline]
-    fn new(mask: &'a [u64], row_count: usize) -> Self {
-        let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
-        assert!(
-            mask.len() >= required_words,
-            "selection_mask shorter than required_words"
-        );
-        Self {
-            mask,
-            word_idx: 0,
-            required_words: narrow(required_words),
-            row_count: narrow(row_count),
-            bits: 0,
+#[inline(always)]
+pub(super) fn for_each_mask_bit(
+    mask: &[u64],
+    row_count: usize,
+    mut visit: impl FnMut(usize) -> Result<(), FrseError>,
+) -> Result<(), FrseError> {
+    let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
+    assert!(
+        mask.len() >= required_words,
+        "selection_mask shorter than required_words"
+    );
+    for (w, &word) in mask[..required_words].iter().enumerate() {
+        let word_base = w * BITMAP_WORD_BITS;
+        let bits = (row_count - word_base).min(BITMAP_WORD_BITS);
+        let mut m = word & word_tail_mask(bits);
+        while m != 0 {
+            let lane = m.trailing_zeros() as usize;
+            m &= m - 1;
+            visit(word_base + lane)?;
         }
     }
-}
-
-impl Iterator for MaskBitIter<'_> {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        while self.bits == 0 {
-            if self.word_idx >= self.required_words {
-                return None;
-            }
-            let w = self.word_idx as usize;
-            let count = (self.row_count as usize - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            self.bits = self.mask[w] & word_tail_mask(count);
-            self.word_idx += 1;
-        }
-        let bit = self.bits.trailing_zeros() as usize;
-        self.bits &= self.bits - 1;
-        Some((self.word_idx as usize - 1) * BITMAP_WORD_BITS + bit)
-    }
+    Ok(())
 }
 
 /// Fast byte-aligned / `u64`-shifted contiguous validity slice copy (avoids 1-bit-at-a-time
@@ -1439,29 +1389,20 @@ fn pack_validity_range(
     if count == 0 {
         return false;
     }
-    match validity {
-        PageValidity::AllValid => false,
+    let valid_count = match validity {
+        PageValidity::AllValid => return false,
         PageValidity::AllNull => {
             output.resize(count.div_ceil(8), 0);
-            true
+            return true;
         }
-        PageValidity::Bitmap(src) => {
-            let valid_count = extract_validity_range(src, range.start, count, output);
-            let any_null = valid_count < count as u64;
-            if !any_null {
-                output.clear();
-            }
-            any_null
-        }
-        PageValidity::Folded(fv) => {
-            let valid_count = fv.extract_range(range.start, count, output);
-            let any_null = valid_count < count as u64;
-            if !any_null {
-                output.clear();
-            }
-            any_null
-        }
+        PageValidity::Bitmap(src) => extract_validity_range(src, range.start, count, output),
+        PageValidity::Folded(fv) => fv.extract_range(range.start, count, output),
+    };
+    let any_null = valid_count < count as u64;
+    if !any_null {
+        output.clear();
     }
+    any_null
 }
 
 enum MaskRangePlan<'a> {
@@ -1471,52 +1412,26 @@ enum MaskRangePlan<'a> {
     Sparse(Vec<u32>),
 }
 
-#[inline(always)]
-fn pack_validity_bits_with(
-    count: usize,
-    output: &mut Vec<u8>,
-    row_ids: impl Iterator<Item = usize>,
-    is_valid: impl Fn(usize) -> bool,
-) -> bool {
-    output.resize(count.div_ceil(8), 0);
-    let mut any_null = false;
-    for (out_idx, row_idx) in row_ids.enumerate() {
-        if is_valid(row_idx) {
-            output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
-        } else {
-            any_null = true;
-        }
-    }
-    if !any_null {
-        output.clear();
-    }
-    any_null
-}
-
 #[inline]
-fn pack_validity_bits(
+fn pack_validity_with(
     validity: PageValidity<'_>,
     count: usize,
     output: &mut Vec<u8>,
-    row_ids: impl Iterator<Item = usize>,
-) -> bool {
+    fill: impl FnOnce(PageValidity<'_>, &mut [u8]) -> Result<bool, FrseError>,
+) -> Result<bool, FrseError> {
     output.clear();
-    if count == 0 {
-        return false;
+    if count == 0 || matches!(validity, PageValidity::AllValid) {
+        return Ok(false);
     }
-    match validity {
-        PageValidity::AllValid => false,
-        PageValidity::AllNull => {
-            output.resize(count.div_ceil(8), 0);
-            true
-        }
-        PageValidity::Bitmap(src) => {
-            pack_validity_bits_with(count, output, row_ids, |r| is_valid_bit(Some(src), r))
-        }
-        PageValidity::Folded(fv) => {
-            pack_validity_bits_with(count, output, row_ids, |r| fv.is_valid(r))
-        }
+    output.resize(count.div_ceil(8), 0);
+    if matches!(validity, PageValidity::AllNull) {
+        return Ok(true);
     }
+    let any_null = fill(validity, output.as_mut_slice())?;
+    if !any_null {
+        output.clear();
+    }
+    Ok(any_null)
 }
 
 /// Visit each 64-row validity word slice covering `range`, yielding `(word, full_mask, take)`.
@@ -1541,20 +1456,41 @@ pub(super) fn for_each_validity_word(
     Ok(())
 }
 
-fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut Vec<u32>) -> u32 {
-    offsets.clear();
-    offsets.reserve(count + 1);
-    offsets.push(0);
-    let mut cum = 0u32;
-    let mut max_len = 0u32;
-    for_each_packed_range_chunk(*view, 0..count, |chunk| {
-        for &len in chunk {
-            max_len = max_len.max(len);
-            cum += len;
-            offsets.push(cum);
+#[derive(Clone, Copy)]
+pub(super) struct FlatDictSlice<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) offsets: &'a [u32],
+}
+
+/// Materialize a flat `(data, offsets)` dictionary table when `work_rows` clears the flat or
+/// compressed amortization threshold (`dict_count / div` floored at `min_rows`), invoking `f`.
+pub(super) fn try_with_materialized_dict<R>(
+    wd: WholeDictPage<'_>,
+    work_rows: usize,
+    (flat_div, comp_div): (usize, usize),
+    (flat_min, comp_min): (usize, usize),
+    f: impl FnOnce(FlatDictSlice<'_>) -> R,
+) -> Result<Option<R>, FrseError> {
+    let dict_count = wd.dict_count() as usize;
+    if let (Some(flat_bytes), _) = wd.flat_payload() {
+        if work_rows >= (dict_count / flat_div).max(flat_min) {
+            let mut offsets = Vec::new();
+            let _ =
+                super::repr::unpack_packed_offsets(wd.dict_row_lens()?, dict_count, &mut offsets);
+            return Ok(Some(f(FlatDictSlice {
+                data: flat_bytes,
+                offsets: &offsets,
+            })));
         }
-    });
-    max_len
+    } else if work_rows >= (dict_count / comp_div).max(comp_min) {
+        let (mut dict_data, mut dict_offsets) = (Vec::new(), Vec::new());
+        PageDecoder::new(wd.dict_page()).all(&mut dict_data, &mut dict_offsets);
+        return Ok(Some(f(FlatDictSlice {
+            data: &dict_data,
+            offsets: &dict_offsets,
+        })));
+    }
+    Ok(None)
 }
 
 fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usize, FrseError> {
@@ -1581,24 +1517,21 @@ fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usi
 }
 
 fn fill_constant_copies(val: &[u8], dst: &mut [u8], count: usize) -> Result<(), FrseError> {
-    let vlen = val.len();
-    let total = count * vlen;
-    if total == 0 {
-        return Ok(());
-    }
-    if dst.len() < total {
-        return Err(FrseError::CorruptBlock {
-            detail: "Constant page decoded bytes exceed output buffer",
-        });
-    }
-    dst[..vlen].copy_from_slice(val);
-    let mut filled = vlen;
-    while filled < total {
-        let step = filled.min(total - filled);
-        dst.copy_within(0..step, filled);
-        filled += step;
-    }
+    FrseError::ensure_corrupt(
+        dst.len() >= count * val.len(),
+        "Constant page decoded bytes exceed output buffer",
+    )?;
+    fill_repeated_bytes(val, dst, count);
     Ok(())
+}
+
+#[inline]
+fn fill_stepped_offsets(dst: &mut [u32], mut off: u32, step: u32) -> u32 {
+    for slot in dst {
+        off += step;
+        *slot = off;
+    }
+    off
 }
 
 fn decode_constant_range(
@@ -1607,46 +1540,41 @@ fn decode_constant_range(
     out: RangeOut<'_>,
 ) -> Result<u32, FrseError> {
     let val = c.value();
-    let vlen = val.len();
     let count = (range.end - range.start) as usize;
     if count == 0 {
         return Ok(0);
     }
-    let step_u32: u32 = narrow(vlen);
+    let step_u32: u32 = narrow(val.len());
     let validity = c.validity();
     if matches!(validity, PageValidity::AllValid) {
         fill_constant_copies(val, out.output, count)?;
-        let mut off = 0u32;
-        for dst in &mut out.row_offsets[1..=count] {
-            off += step_u32;
-            *dst = off;
-        }
-        return Ok(off);
+        return Ok(fill_stepped_offsets(
+            &mut out.row_offsets[1..=count],
+            0,
+            step_u32,
+        ));
     }
-    let mut off = 0u32;
-    let mut out_idx = 0usize;
+    let (mut off, mut out_idx) = (0u32, 0usize);
     for_each_validity_word(
         validity,
         range,
         c.page.row_count() as usize,
         |w, mask, take| {
+            let slots = &mut out.row_offsets[out_idx + 1..=out_idx + take];
             if w == 0 {
-                out.row_offsets[out_idx + 1..=out_idx + take].fill(off);
+                slots.fill(off);
             } else if w == mask {
                 fill_constant_copies(val, &mut out.output[off as usize..], take)?;
-                for dst in &mut out.row_offsets[out_idx + 1..=out_idx + take] {
-                    off += step_u32;
-                    *dst = off;
-                }
+                off = fill_stepped_offsets(slots, off, step_u32);
             } else {
                 let mut bits = w;
-                for i in 0..take {
+                for slot in slots {
                     if (bits & 1) != 0 {
                         fill_constant_copies(val, &mut out.output[off as usize..], 1)?;
                         off += step_u32;
                     }
                     bits >>= 1;
-                    out.row_offsets[out_idx + i + 1] = off;
+                    *slot = off;
                 }
             }
             out_idx += take;
@@ -1663,7 +1591,6 @@ fn decode_constant_indices(
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
     let val = c.value();
-    let vlen = val.len();
     let validity = c.validity();
     let valid_count = if matches!(validity, PageValidity::AllValid) {
         row_ids.len()
@@ -1673,31 +1600,27 @@ fn decode_constant_indices(
             .filter(|&&id| validity.is_valid(id as usize))
             .count()
     };
-    let total_u64 =
-        (valid_count as u64)
-            .checked_mul(vlen as u64)
-            .ok_or(FrseError::OffsetOverflow {
-                detail: "gathered output length exceeds u32::MAX",
-            })?;
-    let total = u32::try_from(total_u64).map_err(|_| FrseError::OffsetOverflow {
-        detail: "gathered output length exceeds u32::MAX",
-    })? as usize;
+    let total = (valid_count as u64)
+        .checked_mul(val.len() as u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or(FrseError::OffsetOverflow {
+            detail: "gathered output length exceeds u32::MAX",
+        })? as usize;
     output.clear();
     if total == 0 {
         row_offsets.resize(row_ids.len() + 1, 0);
         return Ok(());
     }
-    output.reserve(total);
-    let step_u32: u32 = narrow(vlen);
-    let mut off = 0u32;
+    let step_u32: u32 = narrow(val.len());
     if matches!(validity, PageValidity::AllValid) {
         output.resize(total, 0);
-        fill_constant_copies(val, output, row_ids.len())?;
-        for _ in 0..row_ids.len() {
-            off += step_u32;
-            row_offsets.push(off);
-        }
+        fill_repeated_bytes(val, output, row_ids.len());
+        let base = row_offsets.len();
+        row_offsets.resize(base + row_ids.len(), 0);
+        let _ = fill_stepped_offsets(&mut row_offsets[base..], 0, step_u32);
     } else {
+        output.reserve(total);
+        let mut off = 0u32;
         for &id in row_ids {
             if validity.is_valid(id as usize) {
                 output.extend_from_slice(val);

@@ -127,9 +127,8 @@ fn direct_symbol_byte_balanced_splits_roundtrip_skewed_null_and_giant_pages() {
 }
 
 #[test]
-fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
-    use super::views::{VIEW_TILE_ROWS, unpack_delta16_view_tile_meta};
-    use crate::errors::FrseError;
+fn unpack_delta16_tile_meta_computes_exact_suffix_bytes() {
+    use super::framed::unpack_delta16_tile_meta;
     use crate::util::indexed_packed::{IndexedPackedU32, write_indexed_packed};
 
     let mut rlens_bytes = Vec::new();
@@ -137,70 +136,36 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
     write_indexed_packed(&rlens[..], &mut rlens_bytes);
     let row_lens = IndexedPackedU32::open_trusted(&rlens_bytes, 4).unwrap();
 
-    // Case 1: pl > rl - cp_len (10 - 4 = 6, pl = 7 -> must return CorruptBlock, not wrap).
-    let mut plens_bad = Vec::new();
-    write_indexed_packed(&[0u32, 0, 7, 9][..], &mut plens_bad);
-    let plens = IndexedPackedU32::open_trusted(&plens_bad, 4).unwrap();
-    let mut tile_rlens = [0u32; VIEW_TILE_ROWS];
-    let mut tile_plens = [0u32; VIEW_TILE_ROWS];
-    assert!(matches!(
-        unpack_delta16_view_tile_meta(row_lens, plens, 4, 0..4, &mut tile_rlens, &mut tile_plens,),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-
-    // Case 2: cp_len > rl on a non-empty row (rl = 8, cp_len = 9 -> must return CorruptBlock).
-    let mut plens_zero = Vec::new();
-    write_indexed_packed(&[0u32, 0, 0, 0][..], &mut plens_zero);
-    let plens0 = IndexedPackedU32::open_trusted(&plens_zero, 4).unwrap();
-    assert!(matches!(
-        unpack_delta16_view_tile_meta(row_lens, plens0, 9, 0..4, &mut tile_rlens, &mut tile_plens,),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-
-    // Case 3: valid rows including empty row (rl = 0, pl = 0) compute exact bytes and suffixes.
+    // Valid rows including empty row (rl = 0, pl = 0) compute exact suffix bytes.
     let mut plens_ok = Vec::new();
     write_indexed_packed(&[0u32, 0, 5, 4][..], &mut plens_ok);
     let plens_ok = IndexedPackedU32::open_trusted(&plens_ok, 4).unwrap();
-    let meta = unpack_delta16_view_tile_meta(
+    let mut tile_rlens = Vec::new();
+    let mut tile_plens = Vec::new();
+    let (next_row, suf) = unpack_delta16_tile_meta(
         row_lens,
         plens_ok,
         4,
         0..4,
         &mut tile_rlens,
         &mut tile_plens,
-    )
-    .unwrap();
-    assert_eq!(
-        (
-            meta.row_count,
-            meta.total_bytes,
-            meta.suffix_bytes,
-            meta.all_outlined
-        ),
-        (4, 30, 6 + 3, false)
     );
+    assert_eq!((next_row, suf, tile_rlens.len()), (4, 6 + 3, 4));
 
-    // Case 4: every row > 12 bytes sets `all_outlined = true`.
     let mut long_rlens_wire = Vec::new();
     write_indexed_packed(&[13u32, 20, 15, 32][..], &mut long_rlens_wire);
     let long_rlens = IndexedPackedU32::open_trusted(&long_rlens_wire, 4).unwrap();
-    let long_meta = unpack_delta16_view_tile_meta(
+    let (long_next_row, long_suf) = unpack_delta16_tile_meta(
         long_rlens,
         plens_ok,
         4,
         0..4,
         &mut tile_rlens,
         &mut tile_plens,
-    )
-    .unwrap();
+    );
     assert_eq!(
-        (
-            long_meta.row_count,
-            long_meta.total_bytes,
-            long_meta.suffix_bytes,
-            long_meta.all_outlined
-        ),
-        (4, 80, 9 + 16 + 6 + 24, true)
+        (long_next_row, long_suf, tile_rlens.len()),
+        (4, 9 + 16 + 6 + 24, 4)
     );
 }
 
@@ -802,8 +767,8 @@ fn open_trusted_forged_total_raw_bytes_mask_and_range_views_never_corrupt() {
 
 #[test]
 fn inline_only_tile_guards_return_corrupt_block() {
+    use super::MaskOut;
     use super::views::decode_range_views_inline_scratch;
-    use super::{MaskTile, MaskTileScratch};
     use crate::page::repr::PageKind;
     use crate::{CodecConfig, FrseCodec, FrseError};
 
@@ -821,35 +786,26 @@ fn inline_only_tile_guards_return_corrupt_block() {
     let PageKind::Framed(fp) = page.kind() else {
         panic!("expected framed page");
     };
-    let lens = fp.row_lens().expect("row_lens");
-    let mut scratch = MaskTileScratch {
-        tile_data: Vec::new(),
-        tile_offs: Vec::new(),
-        sparse_ids: Vec::with_capacity(256),
-    };
     let (mut data, mut views) = (Vec::new(), Vec::new());
     let dec = page.decode();
-    let masks: [([u64; 4], std::ops::Range<u32>, u32); 3] = [
-        ([u64::MAX, u64::MAX, u64::MAX, u64::MAX], 0..256, 256),
-        ([u64::MAX, u64::MAX, u64::MAX, 0xFF], 0..256, 200),
-        ([0xFF, 0, 0, 0], 256..512, 8),
+    let masks: [([u64; 4], std::ops::Range<u32>); 3] = [
+        ([u64::MAX, u64::MAX, u64::MAX, u64::MAX], 0..256),
+        ([u64::MAX, u64::MAX, u64::MAX, 0xFF], 0..256),
+        ([0xFF, 0, 0, 0], 256..512),
     ];
-    for (mask, tile_range, selected) in masks {
-        let tile_bytes =
-            lens.offset_at(tile_range.end as usize) - lens.offset_at(tile_range.start as usize);
+    for (mask, tile_range) in masks {
         assert!(matches!(
-            dec.mask_views_tile_step(
+            dec.decode_masked_tiles(
                 fp,
-                MaskTile {
-                    range: tile_range,
-                    mask: &mask,
-                    row_count: 256,
-                    selected,
-                    bytes: tile_bytes,
+                tile_range,
+                &mask,
+                &mut data,
+                &mut MaskOut::Views {
+                    buffer_id: 0,
+                    inline_only: true,
+                    has_outlined: false,
+                    views: &mut views,
                 },
-                (0, true),
-                &mut scratch,
-                (&mut data, &mut views),
             ),
             Err(FrseError::CorruptBlock { .. })
         ));
@@ -897,7 +853,7 @@ fn non_monotonic_row_lens_mask_returns_corrupt_block() {
 }
 
 fn assert_pinned_range_and_bulk_parity(label: &str, page: crate::FrsePage<'_>) {
-    let pinned = page.into_pinned().expect("into_pinned");
+    let pinned = page.decode();
     let dec = page.decode();
     let n = page.row_count();
 
@@ -951,7 +907,7 @@ fn assert_pinned_range_and_bulk_parity(label: &str, page: crate::FrsePage<'_>) {
 fn assert_pinned_ra_and_indices_parity(label: &str, page: crate::FrsePage<'_>) {
     use crate::FrseError;
 
-    let pinned = page.into_pinned().expect("into_pinned");
+    let pinned = page.decode();
     let dec = page.decode();
     let n = page.row_count();
 
@@ -1105,7 +1061,7 @@ fn pinned_page_matches_page_decoder_on_constant_and_folded_validity() {
     assert!(const_null_buf.as_page().layout.header().is_constant());
     assert!(const_null_buf.as_page().layout.header().folded_validity());
     for page in [const_buf.as_page(), const_null_buf.as_page()] {
-        let pinned = page.into_pinned().expect("pin");
+        let pinned = page.decode();
         let (mut d1, mut o1, mut d2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         page.decode().all(&mut d1, &mut o1);
         pinned.all(&mut d2, &mut o2);
@@ -1166,26 +1122,24 @@ fn phase2_folded_validity_constant_and_lex_sorted_rejections() {
         Err(FrseError::CorruptBlock { .. })
     ));
 
-    // 2. Unsorted symbol dictionary with FLAG_LEX_SORTED_SYMS must be rejected by open().
-    let sym_table = [2u8, 0, 0, 1, 1, 1, b'z', b'a']; // "z" > "a" (unsorted!)
+    // 2. Unsorted symbol dictionary must be rejected by open().
+    let sym_table = [2u8, 0, 0, 1, 1, b'z', b'a']; // "z" > "a" (unsorted!)
     let row_lens = [0u8, 1, 0, 0, 0];
     let mut residuals = vec![1u8, 0, 0, 0, 0u8, 0u8, 1, 0, 0, 0]; // stream=[0], tok_index=const(1)
     residuals.resize(residuals.len() + 16, 0); // SYMBOL_WIRE_TAIL_PAD
-    let flags = (2u16 << 2)
-        | crate::page::layout::FLAG_ALL_ASCII
-        | crate::page::layout::FLAG_LEX_SORTED_SYMS;
+    let flags = (2u16 << 2) | crate::page::layout::FLAG_ALL_ASCII;
     let mut wire = Vec::new();
     wire.extend_from_slice(b"FRSE");
     wire.push(1);
-    wire.push((1 << 1) | (1 << 4) | (1 << 7));
+    wire.push((1 << 1) | (1 << 4) | (1 << 5)); // ROW_LENS(1), SYMBOL_TABLE(4), RESIDUALS(5)
     wire.extend_from_slice(&flags.to_le_bytes());
     wire.extend_from_slice(&1u32.to_le_bytes());
     wire.extend_from_slice(&1u32.to_le_bytes());
-    wire.extend_from_slice(&u32::try_from(sym_table.len()).unwrap().to_le_bytes());
     wire.extend_from_slice(&u32::try_from(row_lens.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(sym_table.len()).unwrap().to_le_bytes());
     wire.extend_from_slice(&u32::try_from(residuals.len()).unwrap().to_le_bytes());
-    wire.extend_from_slice(&sym_table);
     wire.extend_from_slice(&row_lens);
+    wire.extend_from_slice(&sym_table);
     wire.extend_from_slice(&residuals);
     assert!(matches!(
         FrsePage::open(&wire, &opts),

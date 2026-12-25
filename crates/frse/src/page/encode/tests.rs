@@ -757,12 +757,9 @@ impl<'a> RowSource<'a> for SyntheticLargeRows<'a> {
     fn null_count(&self) -> usize {
         0
     }
-    fn row(&self, index: usize) -> &'a [u8] {
-        let s = index % self.distinct;
-        &self.backing[s..s + self.row_len]
-    }
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
-        Some(self.row(index))
+        let s = index % self.distinct;
+        Some(&self.backing[s..s + self.row_len])
     }
 }
 
@@ -787,14 +784,11 @@ fn whole_dictionary_dedup_roundtrip_and_anchor_cap_abort() {
         offsets.push(narrow(data.len()));
     }
     let src = FlatRows::new(&data, &offsets, Some(&val)).expect("valid");
-    let mut dedup_scratch = WholeDictScratch::default();
-    let sorted = deduplicate_whole_dictionary_rows(&src, &mut dedup_scratch)
-        .expect("fits")
-        .sort_and_materialize();
-    let slices: Vec<&[u8]> = sorted
-        .anchor_offsets
+    let (anchor_data, anchor_offsets, _ids, _const_prefix_len) =
+        deduplicate_whole_dictionary_rows(&src).expect("fits");
+    let slices: Vec<&[u8]> = anchor_offsets
         .windows(2)
-        .map(|w| &sorted.anchor_data[w[0] as usize..w[1] as usize])
+        .map(|w| &anchor_data[w[0] as usize..w[1] as usize])
         .collect();
     assert!(slices.windows(2).all(|p| p[0] < p[1]));
 
@@ -810,10 +804,10 @@ fn whole_dictionary_dedup_roundtrip_and_anchor_cap_abort() {
         row_len,
         row_count: distinct * 2,
     };
-    assert!(deduplicate_whole_dictionary_rows(&big, &mut dedup_scratch).is_none());
+    assert!(deduplicate_whole_dictionary_rows(&big).is_none());
 
-    // Reuse the same WholeDictScratch across a >1024-distinct growth page (exercising rehash +
-    // consecutive duplicates + NULL/empty ordering) followed by a small page.
+    // Verify >1024-distinct growth page (exercising rehash + consecutive duplicates + NULL/empty
+    // ordering) followed by a small page.
     let mut grown_storage: Vec<Vec<u8>> = (0..1_200usize)
         .map(|i| format!("dict_value_{i:04}_payload").into_bytes())
         .collect();
@@ -830,18 +824,16 @@ fn whole_dictionary_dedup_roundtrip_and_anchor_cap_abort() {
     let mut grown_val = vec![0xFFu8; grown_refs.len().div_ceil(8)];
     grown_val[0] &= !1u8; // row 0 is NULL before any valid empty string
     let grown_src = SliceRows::new(&grown_refs, Some(&grown_val)).expect("grown rows");
-    let grown_sorted = deduplicate_whole_dictionary_rows(&grown_src, &mut dedup_scratch)
-        .expect("grown page fits")
-        .sort_and_materialize();
-    assert_eq!(grown_sorted.anchor_offsets.len() - 1, grown_storage.len());
+    let (_, grown_offsets, _, _) =
+        deduplicate_whole_dictionary_rows(&grown_src).expect("grown page fits");
+    assert_eq!(grown_offsets.len() - 1, grown_storage.len());
 
     let small_refs = [b"zeta".as_slice(), b"alpha", b"alpha", b"zeta"];
     let small_src = SliceRows::new(&small_refs, None).expect("small rows");
-    let small_sorted = deduplicate_whole_dictionary_rows(&small_src, &mut dedup_scratch)
-        .expect("reused scratch small page fits")
-        .sort_and_materialize();
-    assert_eq!(small_sorted.anchor_offsets.len() - 1, 2);
-    assert_eq!(small_sorted.ids, vec![1, 0, 0, 1]);
+    let (_, small_offsets, small_ids, _) =
+        deduplicate_whole_dictionary_rows(&small_src).expect("small page fits");
+    assert_eq!(small_offsets.len() - 1, 2);
+    assert_eq!(small_ids, vec![1, 0, 0, 1]);
 }
 
 #[test]

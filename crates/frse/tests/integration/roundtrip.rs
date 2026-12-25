@@ -11,7 +11,7 @@ fn has_radix_exceptions(buf: &FrseBuf<Vec<u8>>) -> bool {
 
 fn symbol_info(buf: &FrseBuf<Vec<u8>>) -> (u16, SymbolWidth) {
     let wire = buf.as_bytes();
-    let Some((off, len)) = crate::section_span(wire, 1) else {
+    let Some((off, len)) = crate::section_span(wire, 4) else {
         return (0, SymbolWidth::U8);
     };
     if len < 4 {
@@ -950,7 +950,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
         let block = FrseCodec::default().encode(slice).unwrap();
         assert_eq!(block.as_page().anchor_mode(), AnchorMode::Direct);
         assert_eq!(block.as_page().residual_mode(), ResidualMode::Nibble16);
-        assert!(crate::section_span(block.as_bytes(), 3).is_some());
+        assert!(crate::section_span(block.as_bytes(), 7).is_some());
         assert!(has_radix_exceptions(&block));
         verify_block_roundtrip_and_queries(&block, slice);
     }

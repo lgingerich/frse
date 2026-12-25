@@ -2,7 +2,7 @@ use fearless_simd::{Level, dispatch};
 
 use super::*;
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::util::bytes::slice_contains;
+use crate::util::bytes::PreparedNeedle;
 use crate::util::input::SliceRows;
 
 /// The exception length array `[1, 255]` packs with a 1-byte base, which a `[0, max]`
@@ -29,8 +29,8 @@ fn radix64_ceiling_check_agrees_with_encoder_at_every_ceiling() {
         ceiling_bytes: narrow(ceiling),
     };
     let encoded = |ceiling: usize| {
-        encode_with_pfor_exceptions(&source, &sizes(ceiling), |row, sink| {
-            alphabet.try_encode_row(row, sink)
+        encode_with_pfor_exceptions(&source, &sizes(ceiling), |row, out| {
+            alphabet.try_encode_row(row, out)
         })
     };
     let RadixEncoded {
@@ -38,11 +38,13 @@ fn radix64_ceiling_check_agrees_with_encoder_at_every_ceiling() {
         exceptions,
         ..
     } = encoded(usize::MAX).expect("within the exception budget");
-    let exact = payload.len() - 32 + 64 + exceptions.map_or(0, |exception| exception.wire_len());
+    let exact = payload.len()
+        + Alphabet64::WIRE_LEN
+        + exceptions.map_or(0, |exception| exception.wire_len());
     for ceiling in exact - 3..=exact + 3 {
         assert_eq!(
-            radix64_beats_ceiling(&source, &sizes(ceiling), &alphabet),
             encoded(ceiling).is_some(),
+            ceiling > exact,
             "ceiling {ceiling}, exact wire {exact}"
         );
     }
@@ -112,7 +114,7 @@ fn spread_constant_template(total_len: usize, variable_len: usize) -> ([u8; 64],
 
 #[test]
 fn skeleton_decode_row_simd_all_length_boundaries() {
-    let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+    let alphabet = Alphabet16::from_bytes(b"0123456789abcdef");
     // Cover variable_len <= 30 (previously hit scalar fallback), exact fast-path ceiling
     // (variable_len == 32, total_len == 48), and general 64B scatter (> 32 variable / > 48
     // total).
@@ -147,7 +149,8 @@ fn skeleton_decode_row_simd_all_length_boundaries() {
         assert!(skeleton.matches_row(&row, &alphabet));
 
         let mut packed = Vec::new();
-        skeleton.encode(&row, &alphabet, &mut packed);
+        let encoded = skeleton.try_encode_row(&row, &alphabet, &mut packed);
+        assert!(encoded.is_some());
         packed.resize(packed.len() + 32, 0);
 
         // Both padded target (64B) and exact unpadded target (total_len) must decode bit-exact.
@@ -189,9 +192,8 @@ fn skeleton_decode_row_simd_all_length_boundaries() {
 }
 
 #[test]
-fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
-    let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
-    // Deterministic non-repeating hex stream of length 140 (covers compressed.len() up to 70).
+fn nibble16_prefilter_and_simd_verify_all_lengths_and_boundaries() {
+    let alphabet = Alphabet16::from_bytes(b"0123456789abcdef");
     let mut stream = Vec::with_capacity(140);
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     for _ in 0..140 {
@@ -201,7 +203,6 @@ fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
         stream.push(alphabet.digit_bytes[((state >> 60) as usize) & 0x0F]);
     }
 
-    // Cover compressed.len() across <16, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65.
     let row_lengths = [
         15usize, 16, 31, 32, 33, 34, 35, 45, 46, 47, 48, 61, 62, 63, 64, 65, 66, 94, 95, 96, 97,
         98, 127, 128, 129, 130,
@@ -211,20 +212,12 @@ fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
         let mut packed = Vec::new();
         alphabet.encode(row, &mut packed);
 
-        // Collect needles covering start, 16B compressed-chunk crossings (decoded ~30..34,
-        // ~62..66, ~94..98), very tail bytes, and odd-length trailing-nibble traps (appending
-        // digit_bytes[0] == b'0' after the last real byte).
         let mut needles: Vec<Vec<u8>> = vec![
-            b"0".to_vec(),
-            b"f".to_vec(),
-            b"00".to_vec(),
-            b"ff".to_vec(),
             b"dead".to_vec(),
             b"0123456".to_vec(),
-            [row[row_len - 1], alphabet.digit_bytes[0]].to_vec(),
             [row[row_len - 2], row[row_len - 1], alphabet.digit_bytes[0]].to_vec(),
         ];
-        for needle_len in [1usize, 2, 3, 4, 5, 7, 16] {
+        for needle_len in [3usize, 4, 5, 7, 16] {
             if needle_len <= row_len {
                 for raw_offset in [
                     0usize,
@@ -243,23 +236,21 @@ fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
             }
         }
 
+        let mut decoded = vec![0u8; row_len + 32];
         dispatch!(Level::new(), simd => {
+            let regs = NibbleSimdRegisters::load(simd, &alphabet);
             for needle in &needles {
                 let pattern = NibbleNeedleSimd::prepare(simd, needle, &alphabet);
-                let got = nibble16_compressed_contains_simd(
-                    simd,
-                    &packed,
-                    row_len,
-                    needle,
-                    &alphabet,
-                    &pattern,
-                );
-                let want = slice_contains(row, needle);
+                let want = PreparedNeedle::new(needle).contains(row);
+                let got = if pattern.find_candidate_byte(simd, &packed).is_some() {
+                    decode_nibble16_simd(simd, &packed, row_len, regs, &mut decoded);
+                    PreparedNeedle::new(needle).contains(&decoded[..row_len])
+                } else {
+                    false
+                };
                 assert_eq!(
                     got, want,
-                    "nibble16_compressed_contains_simd mismatch at row_len={row_len} \
-                     (comp={}) needle={:?}",
-                    packed.len(),
+                    "nibble16 prefilter+verify mismatch at row_len={row_len} needle={:?}",
                     std::str::from_utf8(needle)
                 );
             }
@@ -268,28 +259,26 @@ fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
 }
 
 #[test]
-fn nibble16_compressed_contains_simd_adversarial_long_needles_even_and_odd() {
-    let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+fn nibble16_prefilter_adversarial_long_needles_even_and_odd() {
+    let alphabet = Alphabet16::from_bytes(b"0123456789abcdef");
 
-    // Repetitive row that passes the 2-pair SIMD prefilter and triggers O(L*M) in naive code.
     let mut row = vec![b'0'; 4_000];
     row.extend_from_slice(b"01");
     let mut packed = Vec::new();
     alphabet.encode(&row, &mut packed);
+    let mut decoded = vec![0u8; row.len() + 32];
 
     for needle_len in [4usize, 5, 63, 64, 65, 500, 501] {
         let mut miss_needle = vec![b'0'; needle_len - 1];
         miss_needle.push(b'2');
         dispatch!(Level::new(), simd => {
+            let regs = NibbleSimdRegisters::load(simd, &alphabet);
             let pattern = NibbleNeedleSimd::prepare(simd, &miss_needle, &alphabet);
-            assert!(!nibble16_compressed_contains_simd(
-                simd,
-                &packed,
-                row.len(),
-                &miss_needle,
-                &alphabet,
-                &pattern,
-            ));
+            let got = pattern.find_candidate_byte(simd, &packed).is_some() && {
+                decode_nibble16_simd(simd, &packed, row.len(), regs, &mut decoded);
+                PreparedNeedle::new(&miss_needle).contains(&decoded[..row.len()])
+            };
+            assert!(!got);
         });
 
         for offset in [
@@ -307,18 +296,14 @@ fn nibble16_compressed_contains_simd_adversarial_long_needles_even_and_odd() {
             let mut hit_packed = Vec::new();
             alphabet.encode(&hit_row, &mut hit_packed);
             dispatch!(Level::new(), simd => {
+                let regs = NibbleSimdRegisters::load(simd, &alphabet);
                 let pattern = NibbleNeedleSimd::prepare(simd, &hit_needle, &alphabet);
                 assert!(
-                    nibble16_compressed_contains_simd(
-                        simd,
-                        &hit_packed,
-                        hit_row.len(),
-                        &hit_needle,
-                        &alphabet,
-                        &pattern,
-                    ),
-                    "expected match at offset={offset} needle_len={needle_len}"
+                    pattern.find_candidate_byte(simd, &hit_packed).is_some(),
+                    "prefilter missed at offset={offset} needle_len={needle_len}"
                 );
+                decode_nibble16_simd(simd, &hit_packed, hit_row.len(), regs, &mut decoded);
+                assert!(PreparedNeedle::new(&hit_needle).contains(&decoded[..hit_row.len()]));
             });
         }
     }
@@ -440,16 +425,14 @@ fn radix_exceptions_wire_roundtrip_and_rejects_unsorted_or_empty() {
         })
     ));
 
-    // Unsorted row_ids must be rejected.
-    // `new` leaves ordering to the encoder and reader, so this builds a table only the
-    // reader rejects.
-    let unsorted = RadixExceptions::new(vec![10, 5], vec![0, 1, 2], b"ab".to_vec());
+    // Out-of-bounds row_id (row_ids = [5, 70] in a 64-row page) must be rejected.
+    let oob = RadixExceptions::new(vec![5, 70], vec![0, 1, 2], b"ab".to_vec());
     let mut bad_wire = Vec::new();
-    unsorted.write_wire(&mut bad_wire);
+    oob.write_wire(&mut bad_wire);
     let mut bad_reader = WireReader::new(&bad_wire);
     assert!(matches!(
         RadixExceptions::read_wire(&mut bad_reader, 64),
-        Err(FrseError::CorruptBlock { .. })
+        Err(FrseError::LimitExceeded { .. } | FrseError::CorruptBlock { .. })
     ));
 }
 
@@ -458,8 +441,7 @@ fn assert_pfor_matches(
     meta_bytes: usize,
     matches_fn: impl Fn(&[u8]) -> bool,
     encode_fn: impl Fn(&[u8], &mut Vec<u8>),
-    try_alloc: impl FnMut(&[u8], &mut encode::AllocatingPforSink) -> bool,
-    try_count: impl FnMut(&[u8], &mut encode::CountingPforSink) -> bool,
+    try_alloc: impl FnMut(&[u8], &mut Vec<u8>) -> Option<usize>,
 ) {
     use super::encode::TEST_RADIX_PADDING_BYTES;
     use crate::util::input::RowSource;
@@ -489,7 +471,6 @@ fn assert_pfor_matches(
         ceiling_bytes: u64::MAX,
     };
     let enc = encode_with_pfor_exceptions(source, &sizes, try_alloc).expect("pfor");
-    let cnt = count_with_pfor_exceptions(source, &sizes, try_count).expect("count");
     let exc = enc.exceptions.as_deref().expect("exceptions");
     let mut ref_group_off: Vec<u32> =
         (0..source.len().div_ceil(crate::util::wire::PACKED_GROUP_SIZE))
@@ -509,16 +490,12 @@ fn assert_pfor_matches(
         ),
         (exc_ids.as_slice(), exc_off.as_slice(), exc_data.as_slice())
     );
-    assert_eq!(
-        (cnt.payload_bytes, cnt.exception_wire_bytes),
-        (narrow(ref_pay.len()), narrow(exc.wire_len()))
-    );
 }
 
 #[test]
 fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
     // 1. Nibble16: odd/even clean, NULL, mid-row and final-byte exceptions.
-    let hex = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+    let hex = Alphabet16::from_bytes(b"0123456789abcdef");
     let mut n16: Vec<&[u8]> = vec![b"0123456789abcdef0123456789abcdef"; 64];
     n16[1] = b"0123456789abcde";
     n16[2] = b"012345Z789";
@@ -533,7 +510,6 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         Alphabet16::WIRE_LEN,
         |r| hex.covers(r),
         |r, o| hex.encode(r, o),
-        |r, s| hex.try_encode_row(r, s),
         |r, s| hex.try_encode_row(r, s),
     );
 
@@ -553,15 +529,13 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         &sk_src,
         Alphabet16::WIRE_LEN + sk.wire_len(),
         |r| sk.matches_row(r, &hex),
-        |r, o| sk.encode(r, &hex, o),
-        |r, s| sk.try_encode_row(r, &hex, s),
+        |r, o| assert!(sk.try_encode_row(r, &hex, o).is_some()),
         |r, s| sk.try_encode_row(r, &hex, s),
     );
 
     // 3. Radix64: mod 4 in 0..4, mid-chunk and remainder exceptions.
-    let b64 = Alphabet64::from_digit_bytes(
-        *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
-    );
+    let b64 =
+        Alphabet64::from_bytes(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
     let mut r64: Vec<&[u8]> = vec![b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"; 64];
     r64[0] = b"ABCDE";
     r64[1] = b"ABCDEF";
@@ -576,17 +550,14 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         |r| b64.covers(r),
         |r, o| b64.encode(r, o),
         |r, s| b64.try_encode_row(r, s),
-        |r, s| b64.try_encode_row(r, s),
     );
 }
 
 #[test]
 fn alphabets_is_canonical_tail_lengths_and_rejections() {
-    let mut a16_b = [0u8; 16];
-    a16_b[..10].copy_from_slice(b"0123456789");
-    let a16 = Alphabet16::from_digit_bytes(a16_b);
+    let a16 = Alphabet16::from_bytes(b"0123456789");
     let d16 = a16.digits();
-    assert_eq!(d16, 11);
+    assert_eq!(d16, 10);
     for len in 0..=9usize {
         let inp: Vec<u8> = (0..len).map(|i| b'0' + narrow::<u8, _>(i % 10)).collect();
         let mut pk = Vec::new();
@@ -605,11 +576,9 @@ fn alphabets_is_canonical_tail_lengths_and_rejections() {
         }
     }
 
-    let mut a64_b = [0u8; 64];
-    a64_b[..36].copy_from_slice(b"0123456789abcdefghijklmnopqrstuvwxyz");
-    let a64 = Alphabet64::from_digit_bytes(a64_b);
+    let a64 = Alphabet64::from_bytes(b"0123456789abcdefghijklmnopqrstuvwxyz");
     let d64 = a64.digits();
-    assert_eq!(d64, 37);
+    assert_eq!(d64, 36);
     let pack64 = |digits: &[u8]| -> Vec<u8> {
         let mut out = vec![0u8; (digits.len() * 6).div_ceil(8)];
         for (i, &d) in digits.iter().enumerate() {
@@ -641,34 +610,20 @@ fn alphabets_is_canonical_tail_lengths_and_rejections() {
 
 #[test]
 fn radix_exceptions_rejects_constant_run_bomb_without_oom() {
-    // Forge `exception_count = u32::MAX` encoded as a tiny all-zero constant run:
-    // must fail immediately on group 0 without allocating 16 GiB.
+    // Forge `exception_count = u32::MAX` using 5-byte `MODE_CONSTANT` IndexedPackedU32 arrays:
+    // must fail immediately without allocating 16 GiB.
     let huge_count = u32::MAX as usize;
     let mut wire = Vec::new();
     wire.extend_from_slice(&u32::MAX.to_le_bytes());
-    let mut body = Vec::new();
-    // `CONSTANT_RUN_BIT_WIDTH_TAG` (62), `extra_groups` varint for `ceil(u32::MAX / 64) - 2`,
-    // `value_min = 0`.
-    body.push(62u8);
-    let extra_groups = huge_count.div_ceil(64) - 2;
-    let mut v: u32 = narrow(extra_groups);
-    loop {
-        let mut b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            b |= 0x80;
-        }
-        body.push(b);
-        if v == 0 {
-            break;
-        }
-    }
-    body.push(0u8);
-    wire.extend_from_slice(&narrow::<u32, _>(body.len()).to_le_bytes());
-    wire.extend_from_slice(&body);
+    // ids: MODE_CONSTANT(0) -> gaps all 0 (valid sum = 0 <= row_count - exception_count)
+    wire.extend_from_slice(&5u32.to_le_bytes());
+    wire.extend_from_slice(&[0u8, 0, 0, 0, 0]);
+    // lens: MODE_CONSTANT(1) -> sum = u32::MAX > remaining bytes
+    wire.extend_from_slice(&5u32.to_le_bytes());
+    wire.extend_from_slice(&[0u8, 1, 0, 0, 0]);
     assert!(matches!(
         RadixExceptions::read_wire(&mut WireReader::new(&wire), huge_count),
-        Err(FrseError::CorruptBlock { .. })
+        Err(FrseError::LimitExceeded { .. } | FrseError::CorruptBlock { .. })
     ));
 }
 
@@ -678,7 +633,7 @@ fn skeleton_decode_simd_covers_all_64_var_positions_and_constants() {
 
     use super::decode::NibbleSimdRegisters;
 
-    let hex = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+    let hex = Alphabet16::from_bytes(b"0123456789abcdef");
     // Test total lengths 33..=64 with variable counts spanning 0..32 and 32..63 plus constants
     // at chunk/32-byte boundaries (0, 15, 16, 31, 32, 47, 48, 63).
     let const_masks: [u64; 5] = [
@@ -712,7 +667,7 @@ fn skeleton_decode_simd_covers_all_64_var_positions_and_constants() {
             }
             let sk = SkeletonTemplate::from_parts(narrow(total_len), tpl, cm);
             let mut packed = Vec::new();
-            sk.encode(&row, &hex, &mut packed);
+            assert!(sk.try_encode_row(&row, &hex, &mut packed).is_some());
             let mut packed_padded = packed.clone();
             packed_padded.resize(packed.len() + 32, 0);
 

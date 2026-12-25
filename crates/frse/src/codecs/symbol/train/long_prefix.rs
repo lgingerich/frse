@@ -43,17 +43,20 @@ pub(super) const fn long_prefix_min_hits(sampled_nonempty: usize) -> usize {
     if scaled > floor { scaled } else { floor }
 }
 
+#[inline]
+const fn body_token_divisor(len: usize) -> usize {
+    if len <= PARENT_BRANCH_GUARD_LEN_MAX {
+        8
+    } else {
+        6
+    }
+}
+
 /// Conservative upper bound on body-only tokens needed to encode a repeated prefix fragment of
-/// length `len`: because `LongPrefix` strips candidates before body BPE runs, the body table never
-/// learns their substrings and over-counts `actual_body_tokens`. Repeated `<= 24 B` prefixes pack
-/// into at most `ceil(len / 8)` (2–3) body phrases and longer prefixes into `ceil(len / 6)`.
+/// length `len`.
 #[inline]
 pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) -> usize {
-    let cap = if len <= PARENT_BRANCH_GUARD_LEN_MAX {
-        len.div_ceil(8)
-    } else {
-        len.div_ceil(6)
-    };
+    let cap = len.div_ceil(body_token_divisor(len));
     if actual_body_tokens < cap {
         actual_body_tokens
     } else {
@@ -65,45 +68,36 @@ pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) ->
 /// sampling counts for greedy selection and coverage gating.
 pub(super) struct MinedCandidates<'a> {
     mined: MinedBranchIntervals<'a>,
-    source_row_count: u32,
     sampled_nonempty_count: u32,
 }
 
 impl<'a> MinedCandidates<'a> {
-    pub(super) fn mine(
-        train_heads: &[(&'a [u8], u32)],
-        source_row_count: u32,
-        min_hits: usize,
-    ) -> Self {
-        let sampled_nonempty_count: u32 = narrow(train_heads.len());
-        let mined = mine_branch_intervals(
-            train_heads,
-            LONG_PREFIX_LEN_MIN,
-            LONG_PREFIX_LEN_MAX,
-            min_hits,
-        );
+    pub(super) fn mine(train_heads: &[(&'a [u8], u32)], min_hits: usize) -> Self {
         Self {
-            mined,
-            source_row_count,
-            sampled_nonempty_count,
+            mined: mine_branch_intervals(
+                train_heads,
+                LONG_PREFIX_LEN_MIN,
+                LONG_PREFIX_LEN_MAX,
+                min_hits,
+            ),
+            sampled_nonempty_count: narrow(train_heads.len()),
         }
     }
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.mined.is_empty()
+        self.mined.intervals.is_empty()
     }
 
     /// True iff `iv` is a `17..=24 B` candidate whose 16-byte prefix occurs `>= 3x` as often in
     /// the sorted sample (indicating byte 16 is a branching boundary better served by `table16`).
     fn fails_parent_branch_guard(&self, iv: BranchInterval) -> bool {
-        let h = iv.height();
+        let h = usize::from(iv.height);
         if !(LONG_PREFIX_LEN_MIN..=PARENT_BRANCH_GUARD_LEN_MAX).contains(&h) {
             return false;
         }
-        let slices = self.mined.slices();
-        let start = iv.start();
-        let end = iv.end();
+        let slices = &self.mined.slices;
+        let (start, end) = (iv.start as usize, iv.end as usize);
         let p16 = &slices[start][..usize::from(PHRASE_LEN_MAX)];
         let lo = slices[..start].partition_point(|s| &s[..16] < p16);
         let hi = end + slices[end..].partition_point(|s| &s[..16] <= p16);
@@ -112,25 +106,13 @@ impl<'a> MinedCandidates<'a> {
 
     /// Greedily select up to `max_prefixes` candidates by marginal net wire byte gain, accounting
     /// for nested prefixes via lazy heap re-evaluation.
-    ///
-    /// When `is_subsampled_probe` is true (`projected_raw > scanned_raw`, i.e., `rows` is a
-    /// chunked subsample whose payload savings will be scaled up to the full block), single-chunk
-    /// localized runs (`span < min_global_span`) are skipped so `Delta16` local runs never
-    /// fabricate `eval_scale ×` global savings in tournament probes. Full-block training passes
-    /// `is_subsampled_probe = false`, keeping every unbiased cluster.
     pub(super) fn select(
         &self,
         max_prefixes: usize,
         row_scale: f64,
-        is_subsampled_probe: bool,
         token_bytes: f64,
     ) -> Vec<&'a [u8]> {
-        let min_span = if is_subsampled_probe && self.source_row_count >= 32 {
-            narrow((self.source_row_count as usize / 4).clamp(16, 48))
-        } else {
-            0
-        };
-        self.select_with_coverage(max_prefixes, row_scale, min_span, token_bytes)
+        self.select_with_coverage(max_prefixes, row_scale, 0, token_bytes)
             .0
     }
 
@@ -144,8 +126,8 @@ impl<'a> MinedCandidates<'a> {
         min_span: u32,
         token_bytes: f64,
     ) -> (Vec<&'a [u8]>, usize, usize) {
-        let slices = self.mined.slices();
-        let intervals = self.mined.intervals();
+        let slices = &self.mined.slices;
+        let intervals = &self.mined.intervals;
         if max_prefixes == 0 || intervals.is_empty() {
             return (Vec::new(), 0, 0);
         }
@@ -153,7 +135,7 @@ impl<'a> MinedCandidates<'a> {
         let mut heap: BinaryHeap<(usize, Reverse<u32>)> =
             BinaryHeap::with_capacity(intervals.len());
         for (ci, &iv) in intervals.iter().enumerate() {
-            if iv.span() < min_span as usize || self.fails_parent_branch_guard(iv) {
+            if iv.span < min_span || self.fails_parent_branch_guard(iv) {
                 continue;
             }
             let gain = marginal_gain(iv, &covered_len, row_scale, token_bytes);
@@ -181,10 +163,9 @@ impl<'a> MinedCandidates<'a> {
                 heap.push((cur_q, Reverse(ci_u32)));
                 continue;
             }
-            let h: u16 = narrow(iv.height());
-            selected.push(&slices[iv.start()][..iv.height()]);
-            for slot in &mut covered_len[iv.start()..iv.end()] {
-                *slot = (*slot).max(h);
+            selected.push(&slices[iv.start as usize][..usize::from(iv.height)]);
+            for slot in &mut covered_len[iv.start as usize..iv.end as usize] {
+                *slot = (*slot).max(iv.height);
             }
         }
         let (sample_saved_bytes, sample_matched_rows) = covered_len
@@ -231,7 +212,7 @@ pub(crate) fn estimate_sample_savings(
     if sample_heads.len() < min_hits || max_prefixes == 0 || full_nonempty_rows == 0 {
         return LongPrefixSavingsEstimate::default();
     }
-    let mined = MinedCandidates::mine(sample_heads, 0, min_hits);
+    let mined = MinedCandidates::mine(sample_heads, min_hits);
     if mined.is_empty() {
         return LongPrefixSavingsEstimate::default();
     }
@@ -255,18 +236,16 @@ pub(crate) fn estimate_sample_savings(
 fn est_body_tokens(len: u16) -> f64 {
     if len == 0 {
         0.0
-    } else if usize::from(len) <= PARENT_BRANCH_GUARD_LEN_MAX {
-        (f64::from(len) / 8.0).max(1.0)
     } else {
-        (f64::from(len) / 6.0).max(1.0)
+        (f64::from(len) / (body_token_divisor(usize::from(len)) as f64)).max(1.0)
     }
 }
 
 fn marginal_gain(iv: BranchInterval, covered_len: &[u16], row_scale: f64, token_bytes: f64) -> f64 {
-    let h: u16 = narrow(iv.height());
+    let h = iv.height;
     let est_h = est_body_tokens(h);
     let mut saved_tokens = 0.0f64;
-    for &cov in &covered_len[iv.start()..iv.end()] {
+    for &cov in &covered_len[iv.start as usize..iv.end as usize] {
         if cov == 0 {
             saved_tokens += (est_h - 1.0).max(1.0);
         } else if cov < h {
@@ -283,11 +262,11 @@ pub(super) fn strip_train_samples<'a>(
     is_head: &[bool],
     prefixes: &[&[u8]],
 ) -> (Vec<&'a [u8]>, usize) {
-    let matcher = PrefixHashMatcher::from_slices(prefixes);
+    let matcher = PrefixHashMatcher::build(prefixes.len(), |i| prefixes[i]);
     let mut out = Vec::with_capacity(samples.len());
     let mut total_bytes = 0usize;
     for (&slice, &head) in samples.iter().zip(is_head) {
-        let stripped = if head && let Some((plen, _)) = matcher.match_slices(slice, prefixes) {
+        let stripped = if head && let Some((plen, _)) = matcher.match_row(slice, |i| prefixes[i]) {
             &slice[plen..]
         } else {
             slice
@@ -300,67 +279,12 @@ pub(super) fn strip_train_samples<'a>(
     (out, total_bytes)
 }
 
-/// Drop every failing prefix that has no failing strictly longer descendant, so a failing ancestor
-/// gets re-evaluated in the next iteration after absorbing dropped children's hits.
-fn drop_failing_leaves(
-    candidates: &[&[u8]],
-    alive_map: &[usize],
-    failing: &[bool],
-    alive: &mut [bool],
-) {
-    let mut dropped_any = false;
-    for &i in alive_map {
-        if !failing[i] {
-            continue;
-        }
-        let p = candidates[i];
-        let has_failing_child = alive_map
-            .iter()
-            .any(|&c| failing[c] && candidates[c].len() > p.len() && candidates[c].starts_with(p));
-        if !has_failing_child {
-            alive[i] = false;
-            dropped_any = true;
-        }
-    }
-    assert!(
-        dropped_any,
-        "a finite poset of failing prefixes always has at least one maximal failing leaf"
-    );
-}
-
-fn finalize_pruned_prefixes<'a>(
-    candidates: &[&'a [u8]],
-    alive_map: &[usize],
-    body_tokens: &[usize],
-    hits: &[u32],
-    (eval_count, row_scale, token_bytes): (usize, f64, f64),
-) -> (Vec<&'a [u8]>, f64) {
-    let mut total_hits = 0usize;
-    let mut total_savings = 0.0f64;
-    let mut total_wire = size_of::<u16>() as f64;
-    let mut surviving = Vec::with_capacity(alive_map.len());
-    for &i in alive_map {
-        let p = candidates[i];
-        let extra = body_tokens[i].saturating_sub(1);
-        total_hits += hits[i] as usize;
-        total_savings += f64::from(hits[i]) * row_scale * (extra as f64) * token_bytes;
-        total_wire += 1.0 + (p.len() as f64);
-        surviving.push(p);
-    }
-    let net_savings = total_savings - total_wire;
-    if total_hits * 100 < eval_count * LONG_PREFIX_MIN_COVERAGE_PERCENT
-        || net_savings < LONG_PREFIX_NET_SAVINGS_MIN_BYTES
-    {
-        return (Vec::new(), 0.0);
-    }
-    (surviving, net_savings)
-}
-
 /// Post-BPE validation pruner (zero retraining): computes capped body-token counts for every
-/// candidate `LongPrefix` (breaking the pre-BPE stripping self-fulfilling prophecy), iteratively
-/// drops failing leaves so their hits re-attribute to shorter surviving ancestors before those
-/// ancestors are judged, enforces the `>= 15%` coverage and `>= 64 B` net-savings floor, and
-/// returns `(surviving_prefixes, net_savings_bytes)`.
+/// candidate `LongPrefix` (breaking the pre-BPE stripping self-fulfilling prophecy), matches
+/// `eval_heads` once, walks candidates bottom-up from longest to shortest so any failing leaf
+/// re-attributes its hits to its nearest shorter ancestor before that ancestor is judged, enforces
+/// the `>= 15%` coverage and `>= 64 B` net-savings floor, and returns
+/// `(surviving_prefixes, net_savings_bytes)`.
 pub(super) fn validation_prune<'a>(
     candidates: &[&'a [u8]],
     eval_heads: &[(&[u8], u32)],
@@ -376,66 +300,58 @@ pub(super) fn validation_prune<'a>(
         .iter()
         .map(|&p| capped_body_tokens(count_body_tokens(p), p.len()))
         .collect();
-    let mut alive = vec![true; m];
-    let mut alive_slices: Vec<&[u8]> = Vec::with_capacity(m);
-    let mut alive_map: Vec<usize> = Vec::with_capacity(m);
+    let matcher = PrefixHashMatcher::build(candidates.len(), |i| candidates[i]);
     let mut hits = vec![0u32; m];
-    let mut failing = vec![false; m];
+    for &(head, _) in eval_heads {
+        if let Some((_, pi)) = matcher.match_row(head, |i| candidates[i]) {
+            hits[pi] += 1;
+        }
+    }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_unstable_by(|&a, &b| candidates[b].len().cmp(&candidates[a].len()));
 
-    loop {
-        alive_slices.clear();
-        alive_map.clear();
-        for (i, &is_alive) in alive.iter().enumerate() {
-            if is_alive {
-                alive_slices.push(candidates[i]);
-                alive_map.push(i);
+    let mut alive = vec![true; m];
+    for &i in &order {
+        let p = candidates[i];
+        let parent = (0..m)
+            .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
+            .max_by_key(|&j| candidates[j].len());
+        let extra_tokens = match parent {
+            Some(j) => {
+                let delta = &p[candidates[j].len()..];
+                capped_body_tokens(count_body_tokens(delta), delta.len())
+            }
+            None => body_tokens[i].saturating_sub(1),
+        };
+        let scaled_savings = f64::from(hits[i]) * row_scale * (extra_tokens as f64) * token_bytes;
+        if scaled_savings <= 1.0 + (p.len() as f64) {
+            alive[i] = false;
+            if let Some(j) = parent {
+                hits[j] += hits[i];
             }
         }
-        if alive_slices.is_empty() {
-            return (Vec::new(), 0.0);
-        }
-        let matcher = PrefixHashMatcher::from_slices(&alive_slices);
-        hits.fill(0);
-        for &(head, _) in eval_heads {
-            if let Some((_, local_pi)) = matcher.match_slices(head, &alive_slices) {
-                hits[alive_map[local_pi]] += 1;
-            }
-        }
-
-        failing.fill(false);
-        let mut any_failing = false;
-        for &i in &alive_map {
-            let p = candidates[i];
-            let parent = alive_map
-                .iter()
-                .copied()
-                .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
-                .max_by_key(|&j| candidates[j].len());
-            let extra_tokens = match parent {
-                Some(j) => {
-                    let delta = &p[candidates[j].len()..];
-                    capped_body_tokens(count_body_tokens(delta), delta.len())
-                }
-                None => body_tokens[i].saturating_sub(1),
-            };
-            let scaled_savings =
-                f64::from(hits[i]) * row_scale * (extra_tokens as f64) * token_bytes;
-            if scaled_savings <= 1.0 + (p.len() as f64) {
-                failing[i] = true;
-                any_failing = true;
-            }
-        }
-        if !any_failing {
-            break;
-        }
-        drop_failing_leaves(candidates, &alive_map, &failing, &mut alive);
     }
 
-    finalize_pruned_prefixes(
-        candidates,
-        &alive_map,
-        &body_tokens,
-        &hits,
-        (eval_heads.len(), row_scale, token_bytes),
-    )
+    let mut total_hits = 0usize;
+    let mut total_savings = 0.0f64;
+    let mut total_wire = size_of::<u16>() as f64;
+    let mut surviving = Vec::with_capacity(m);
+    for (i, &is_alive) in alive.iter().enumerate() {
+        if !is_alive {
+            continue;
+        }
+        let p = candidates[i];
+        let extra = body_tokens[i].saturating_sub(1);
+        total_hits += hits[i] as usize;
+        total_savings += f64::from(hits[i]) * row_scale * (extra as f64) * token_bytes;
+        total_wire += 1.0 + (p.len() as f64);
+        surviving.push(p);
+    }
+    let net_savings = total_savings - total_wire;
+    if total_hits * 100 < eval_heads.len() * LONG_PREFIX_MIN_COVERAGE_PERCENT
+        || net_savings < LONG_PREFIX_NET_SAVINGS_MIN_BYTES
+    {
+        return (Vec::new(), 0.0);
+    }
+    (surviving, net_savings)
 }

@@ -210,7 +210,7 @@ fn whole_dictionary_forged_anchor_count_bomb_rejected_by_page() {
     let mut dict_page = vec![0u8; 20];
     dict_page[0..4].copy_from_slice(b"FRSE");
     dict_page[4] = 1; // version
-    dict_page[5] = 1 << 4; // SLOT_ROW_LENS only
+    dict_page[5] = 1 << 1; // SLOT_ROW_LENS only
     dict_page[6..8].copy_from_slice(&(1u16 << 11).to_le_bytes()); // Direct + Empty + SORTED_UNIQUE
     dict_page[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // forged dict_count = u32::MAX
     dict_page[12..16].copy_from_slice(&0u32.to_le_bytes()); // total_raw_bytes = 0
